@@ -1,0 +1,38 @@
+// FILE PATH: /config.js  (put directly in the main page of repo: pondmaster-api (server repo), no folder)
+'use strict';
+// Settings are read from "Environment Variables" (set on Render, never written in code).
+
+function list(v, fallback) {
+  return (v || fallback)
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function load(env = process.env) {
+  const ipSource = (env.IP_SOURCE || 'cf').toLowerCase();
+  return {
+    port: Number(env.PORT) || 3000,
+    botToken: env.BOT_TOKEN || '',
+    mongoUri: env.MONGODB_URI || '',
+    dbName: env.DB_NAME || 'pondmaster',
+    allowedOrigins: list(env.ALLOWED_ORIGINS, 'https://pondmaster.click'),
+    // If set, every request must carry header "x-origin-secret: <this value>".
+    // Cloudflare adds it for you (see guide), so nobody can attack the server directly.
+    originSecret: env.ORIGIN_SECRET || '',
+    ipSource: ['cf', 'xff', 'socket'].includes(ipSource) ? ipSource : 'cf',
+    authMaxAgeSec: Number(env.AUTH_MAX_AGE_SEC) || 86400,
+    // limits (per minute / per 10 seconds)
+    ipPerMin: Number(env.IP_PER_MIN) || 600,
+    userPer10s: Number(env.USER_PER_10S) || 30,
+  };
+}
+
+function problems(cfg) {
+  const p = [];
+  if (!cfg.botToken) p.push('BOT_TOKEN is missing');
+  if (!cfg.mongoUri) p.push('MONGODB_URI is missing');
+  return p;
+}
+
+module.exports = { load, problems };
