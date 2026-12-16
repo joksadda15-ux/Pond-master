@@ -9,6 +9,7 @@ const game = require('./lib-game');
 const { verifyInitData } = require('./lib-telegram');
 const { mutate, loginPlayer } = require('./lib-store');
 const sec = require('./lib-security');
+const deposit = require('./lib-deposit');
 
 class HttpError extends Error {
   constructor(status, code, message, extra) {
@@ -79,6 +80,7 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
   const userLimit = new sec.RateLimiter({ windowMs: 10000, max: cfg.userPer10s });
   const loginLimit = new sec.RateLimiter({ windowMs: 60000, max: 20 });
   const promoLimit = new sec.RateLimiter({ windowMs: 60000, max: 5 });
+  const depLimit = new sec.RateLimiter({ windowMs: 60000, max: 6 });
   const penalty = new sec.Penalty({ strikes: 20, windowMs: 600000, banMs: 900000 });
 
   function tooMany(r) {
@@ -152,15 +154,40 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
     }
 
     if (name === 'login') {
-      const doc = await loginPlayer(store, v.user, v.startParam, now);
+      let doc = await loginPlayer(store, v.user, v.startParam, now);
       if (doc.banned) throw new HttpError(403, 'banned', 'Account blocked');
+      if (doc.pond.length > game.MAX_POND) {
+        // old players who had up to 10 fish in the pond: keep the first 6
+        try {
+          doc = (await mutate(store, uid, (d) => game.fixPond(d), now)).doc;
+        } catch (e) {
+          /* not important, will be fixed on the next login */
+        }
+      }
       return send(res, 200, {
         ok: true,
         now,
         me: { id: doc._id, name: doc.name, username: doc.username },
-        config: game.publicConfig(),
+        config: game.publicConfig(cfg.depositAddress ? { address: cfg.depositAddress, rate: cfg.coinPerTon } : null),
         state: game.publicState(doc),
       });
+    }
+
+    // Deposit check: the server itself reads the blockchain. The player's request body is NOT used.
+    let params = body;
+    if (name === 'checkdep') {
+      if (!cfg.depositAddress) throw new HttpError(503, 'no_deposit', 'Deposit is not available yet');
+      const dr = depLimit.hit('u' + uid, now);
+      if (!dr.allowed) throw tooMany(dr);
+      let txs;
+      try {
+        txs = await deposit.fetchIncoming(cfg);
+      } catch (e) {
+        console.error(JSON.stringify({ level: 'warn', msg: 'deposit lookup failed: ' + String(e && e.message).slice(0, 120) }));
+        throw new HttpError(502, 'chain_busy', 'Could not read payments right now, try again in a minute');
+      }
+      const memo = 'pm' + uid;
+      params = { txs: txs.filter((t) => t.comment === memo), rate: cfg.coinPerTon };
     }
 
     const { doc, result } = await mutate(
@@ -168,7 +195,7 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
       uid,
       (d) => {
         if (d.banned) throw new game.GameError('banned', 'Account blocked');
-        return game.ACTIONS[name](d, body, now);
+        return game.ACTIONS[name](d, params, now);
       },
       now
     );
