@@ -25,6 +25,10 @@ function load(env = process.env) {
     // limits (per minute / per 10 seconds)
     ipPerMin: Number(env.IP_PER_MIN) || 600,
     userPer10s: Number(env.USER_PER_10S) || 30,
+    // Deposit (TON). Leave DEPOSIT_ADDRESS empty to switch deposits off.
+    depositAddress: (env.DEPOSIT_ADDRESS || '').trim(),
+    tonApiKey: env.TONCENTER_KEY || '', // optional (free key from @tonapibot) - avoids rate limits
+    coinPerTon: Number(env.COIN_PER_TON) || 25000, // how many coins a player gets for 1 TON
   };
 }
 
