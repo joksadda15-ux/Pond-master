@@ -1,0 +1,16 @@
+{
+  "name": "pondmaster-api",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pond Master Telegram mini app - secure game API",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "mongodb": "^6.12.0"
+  }
+}
