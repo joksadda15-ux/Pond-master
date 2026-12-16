@@ -13,6 +13,10 @@ const HOUR_MS = 3600000;
 const FISH = {
   clown: { n: 'Clownfish', p: 100, i: 12 },
   tang: { n: 'Blue Tang', p: 250, i: 30 },
+  turtle: { n: 'Sea Turtle', p: 500, i: 65 },
+  koi: { n: 'Red Koi', p: 1000, i: 140 },
+  puffer: { n: 'Pufferfish', p: 2000, i: 300 },
+  angel: { n: 'Angelfish', p: 4000, i: 650 },
 };
 
 const DAILY = [30, 40, 50, 60, 70, 80, 100];
