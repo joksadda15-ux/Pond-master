@@ -7,7 +7,9 @@
 
 const game = require('./lib-game');
 const { verifyInitData } = require('./lib-telegram');
-const { mutate, loginPlayer } = require('./lib-store');
+const { mutate, loginPlayer, settings } = require('./lib-store');
+const tg = require('./lib-tg');
+const admin = require('./lib-admin');
 const sec = require('./lib-security');
 const deposit = require('./lib-deposit');
 
@@ -21,6 +23,7 @@ class HttpError extends Error {
 }
 
 const MAX_BODY = 2048;
+const MAX_BOT_BODY = 32768; // Telegram updates (the admin typing a long broadcast) are bigger than game requests
 
 function send(res, status, obj, headers) {
   if (res.headersSent) return;
@@ -33,17 +36,17 @@ function send(res, status, obj, headers) {
   res.end(body);
 }
 
-function readBody(req) {
+function readBody(req, max = MAX_BODY) {
   return new Promise((resolve, reject) => {
     const cl = Number(req.headers['content-length']);
-    if (cl > MAX_BODY) return reject(new HttpError(413, 'too_large', 'Request too large'));
+    if (cl > max) return reject(new HttpError(413, 'too_large', 'Request too large'));
     const chunks = [];
     let size = 0;
     let failed = false;
     req.on('data', (c) => {
       if (failed) return;
       size += c.length;
-      if (size > MAX_BODY) {
+      if (size > max) {
         failed = true;
         reject(new HttpError(413, 'too_large', 'Request too large'));
       } else chunks.push(c);
@@ -53,10 +56,10 @@ function readBody(req) {
   });
 }
 
-async function readJson(req) {
+async function readJson(req, max) {
   if (req.method !== 'POST') return {};
   const ct = String(req.headers['content-type'] || '');
-  const raw = await readBody(req);
+  const raw = await readBody(req, max);
   if (!raw.trim()) return {};
   if (!/^application\/json/i.test(ct)) throw new HttpError(415, 'bad_type', 'Send JSON');
   let v;
@@ -71,11 +74,19 @@ async function readJson(req) {
 
 const STATUS = {
   banned: 403,
+  locked: 403,
+  paused: 503,
   no_player: 409,
   busy: 503,
 };
 
 function createApp({ cfg, store, clock = () => Date.now() }) {
+  tg.init(cfg.botToken);
+  const seenUpdates = []; // Telegram repeats an update if we answer slowly: never do the same tap twice
+  const tellAdmins = (text, extra) => {
+    for (const id of cfg.adminIds) tg.send(id, text, extra).catch(() => {});
+  };
+
   const ipLimit = new sec.RateLimiter({ windowMs: 60000, max: cfg.ipPerMin });
   const userLimit = new sec.RateLimiter({ windowMs: 10000, max: cfg.userPer10s });
   const loginLimit = new sec.RateLimiter({ windowMs: 60000, max: 20 });
@@ -123,6 +134,26 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
 
     const m = /^\/api\/([a-z]{3,10})$/.exec(path);
     const name = m ? m[1] : null;
+
+    // Telegram webhook of the admin bot (only Telegram knows the secret word)
+    if (name === 'bot') {
+      if (req.method !== 'POST') throw new HttpError(405, 'bad_method', 'Use POST');
+      if (!cfg.webhookSecret || !cfg.adminIds.length) throw new HttpError(503, 'bot_off', 'Bot is not set up');
+      if (!sec.timingSafeEq(String(req.headers['x-telegram-bot-api-secret-token'] || ''), cfg.webhookSecret)) {
+        penalty.strike(ip, now);
+        throw new HttpError(403, 'forbidden', 'Forbidden');
+      }
+      const upd = await readJson(req, MAX_BOT_BODY);
+      send(res, 200, { ok: true }); // answer Telegram at once, work in the background
+      if (typeof upd.update_id === 'number') {
+        if (seenUpdates.includes(upd.update_id)) return;
+        seenUpdates.push(upd.update_id);
+        if (seenUpdates.length > 300) seenUpdates.shift();
+      }
+      admin.handleUpdate(upd, { store, cfg }).catch((e) => console.error(JSON.stringify({ level: 'error', msg: 'bot: ' + String(e && e.message).slice(0, 300) })));
+      return;
+    }
+
     const isAction = name && Object.prototype.hasOwnProperty.call(game.ACTIONS, name);
     if (!name || (name !== 'login' && !isAction)) throw new HttpError(404, 'not_found', 'Not found');
     if (req.method !== 'POST') throw new HttpError(405, 'bad_method', 'Use POST', {});
@@ -168,13 +199,15 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
     if (name === 'login') {
       const doc = await loginPlayer(store, v.user, v.startParam, now);
       if (doc.banned) throw new HttpError(403, 'banned', 'Account blocked');
+      const S = await settings(store, cfg);
       return send(res, 200, {
         ok: true,
         now,
         me: { id: doc._id, name: doc.name, username: doc.username },
         config: game.publicConfig({
-          deposit: cfg.depositAddress ? { address: cfg.depositAddress, rate: cfg.coinPerTon } : null,
+          deposit: cfg.depositAddress && S.depositOn ? { address: cfg.depositAddress, rate: S.goldPerTon } : null,
           adsOn: cfg.adsEnabled,
+          withdrawOn: S.withdrawOn,
         }),
         state: game.publicState(doc),
       });
@@ -182,8 +215,11 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
 
     // Deposit check: the server itself reads the blockchain. The player's request body is NOT used.
     let params = body;
+    let S = null;
+    if (name === 'checkdep' || name === 'withdraw') S = await settings(store, cfg);
     if (name === 'checkdep') {
       if (!cfg.depositAddress) throw new HttpError(503, 'no_deposit', 'Deposit is not available yet');
+      if (!S.depositOn) throw new HttpError(503, 'deposits_off', 'Deposits are paused for a short time');
       const dr = depLimit.hit('u' + uid, now);
       if (!dr.allowed) throw tooMany(dr);
       let txs;
@@ -194,7 +230,7 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
         throw new HttpError(502, 'chain_busy', 'Could not read payments right now, try again in a minute');
       }
       const memo = 'pm' + uid;
-      params = { txs: txs.filter((t) => t.comment === memo), rate: cfg.coinPerTon };
+      params = { txs: txs.filter((t) => t.comment === memo), rate: S.goldPerTon };
     }
 
     const { doc, result } = await mutate(
@@ -202,10 +238,23 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
       uid,
       (d) => {
         if (d.banned) throw new game.GameError('banned', 'Account blocked');
+        if (d.locked && game.LOCK_BLOCKED.includes(name)) throw new game.GameError('locked', 'Your account is under review. Contact support.');
+        if (name === 'withdraw' && !S.withdrawOn) throw new game.GameError('paused', 'Withdrawals are paused for a short time.');
         return game.ACTIONS[name](d, params, now);
       },
       now
     );
+    // tell the admin about money moving (fire and forget)
+    if (name === 'withdraw' && cfg.adminIds.length) {
+      const w = doc.wd[0];
+      tellAdmins(`💸 <b>New withdrawal request</b>\n👤 ${tg.esc(doc.name)}${doc.username ? ' (@' + tg.esc(doc.username) + ')' : ''} · <code>${uid}</code>\n🌊 ${w.amt.toLocaleString('en')} $POND → <b>${w.ton.toFixed(4)} TON</b>`, {
+        reply_markup: { inline_keyboard: [[{ text: '💸 Open withdrawals', callback_data: 'a_wd:0' }]] },
+      });
+    }
+    if (name === 'checkdep' && cfg.adminIds.length) {
+      const d0 = doc.deps[0];
+      tellAdmins(`💰 <b>Gold deposit</b>\n👤 ${tg.esc(doc.name)} · <code>${uid}</code>\n💎 ${d0 ? d0.ton : '?'} TON → ${result}`);
+    }
     return send(res, 200, { ok: true, now, message: result || '', state: game.publicState(doc) });
   }
 
