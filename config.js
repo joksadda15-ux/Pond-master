@@ -28,7 +28,10 @@ function load(env = process.env) {
     // Deposit (TON). Leave DEPOSIT_ADDRESS empty to switch deposits off.
     depositAddress: (env.DEPOSIT_ADDRESS || '').trim(),
     tonApiKey: env.TONCENTER_KEY || '', // optional (free key from @tonapibot) - avoids rate limits
-    coinPerTon: Number(env.COIN_PER_TON) || 25000, // how many coins a player gets for 1 TON
+    coinPerTon: Number(env.COIN_PER_TON) || 25000, // gold coins per 1 TON (10,000 gold = $1, so set this to TON price in USD x 10,000)
+    // Ads: keep OFF until a real ad network is connected (otherwise players could claim free feed).
+    // Set ADS_ENABLED=1 on Render to switch the "watch ad" buttons on.
+    adsEnabled: env.ADS_ENABLED === '1',
   };
 }
 
