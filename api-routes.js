@@ -81,6 +81,8 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
   const loginLimit = new sec.RateLimiter({ windowMs: 60000, max: 20 });
   const promoLimit = new sec.RateLimiter({ windowMs: 60000, max: 5 });
   const depLimit = new sec.RateLimiter({ windowMs: 60000, max: 6 });
+  const wdLimit = new sec.RateLimiter({ windowMs: 60000, max: 5 });
+  const adLimit = new sec.RateLimiter({ windowMs: 60000, max: 30 });
   const penalty = new sec.Penalty({ strikes: 20, windowMs: 600000, banMs: 900000 });
 
   function tooMany(r) {
@@ -153,22 +155,27 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
       if (!pr.allowed) throw tooMany(pr);
     }
 
+    if (name === 'withdraw') {
+      const wr = wdLimit.hit('u' + uid, now);
+      if (!wr.allowed) throw tooMany(wr);
+    }
+    if (name === 'adstart' || name === 'adview') {
+      if (!cfg.adsEnabled) throw new HttpError(503, 'no_ads', 'Ads are not available yet');
+      const ar = adLimit.hit('u' + uid, now);
+      if (!ar.allowed) throw tooMany(ar);
+    }
+
     if (name === 'login') {
-      let doc = await loginPlayer(store, v.user, v.startParam, now);
+      const doc = await loginPlayer(store, v.user, v.startParam, now);
       if (doc.banned) throw new HttpError(403, 'banned', 'Account blocked');
-      if (doc.pond.length > game.MAX_POND) {
-        // old players who had up to 10 fish in the pond: keep the first 6
-        try {
-          doc = (await mutate(store, uid, (d) => game.fixPond(d), now)).doc;
-        } catch (e) {
-          /* not important, will be fixed on the next login */
-        }
-      }
       return send(res, 200, {
         ok: true,
         now,
         me: { id: doc._id, name: doc.name, username: doc.username },
-        config: game.publicConfig(cfg.depositAddress ? { address: cfg.depositAddress, rate: cfg.coinPerTon } : null),
+        config: game.publicConfig({
+          deposit: cfg.depositAddress ? { address: cfg.depositAddress, rate: cfg.coinPerTon } : null,
+          adsOn: cfg.adsEnabled,
+        }),
         state: game.publicState(doc),
       });
     }
