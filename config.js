@@ -32,6 +32,12 @@ function load(env = process.env) {
     // Ads: keep OFF until a real ad network is connected (otherwise players could claim free feed).
     // Set ADS_ENABLED=1 on Render to switch the "watch ad" buttons on.
     adsEnabled: env.ADS_ENABLED === '1',
+    // Admin panel (Telegram bot). ADMIN_ID = your numeric Telegram id (several: 111,222).
+    adminIds: list(env.ADMIN_ID, ''),
+    // Secret word Telegram sends with every webhook call (set it with set-webhook.js). Letters, digits, _ and - only.
+    webhookSecret: env.WEBHOOK_SECRET || '',
+    gameUrl: env.GAME_URL || 'https://pondmaster.click',
+    proofChannel: env.PROOF_CHANNEL || '', // optional: paid withdrawals are posted here (bot must be admin), e.g. @pond_proofs
   };
 }
 
