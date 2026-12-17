@@ -23,7 +23,7 @@ class MemStore {
   }
   async replace(id, ver, doc) {
     const cur = this.docs.get(id);
-    if (!cur || cur.ver !== ver) return false;
+    if (!cur || (cur.ver || 0) !== ver) return false;
     this.docs.set(id, JSON.parse(JSON.stringify(doc)));
     return true;
   }
@@ -57,7 +57,9 @@ class MongoStore {
     }
   }
   async replace(id, ver, doc) {
-    const r = await this.col.replaceOne({ _id: id, ver }, doc);
+    // old players (saved before the "ver" number existed) have no ver field at all: treat that as 0
+    const filter = ver === 0 ? { _id: id, $or: [{ ver: 0 }, { ver: { $exists: false } }] } : { _id: id, ver };
+    const r = await this.col.replaceOne(filter, doc);
     return r.matchedCount === 1;
   }
   async close() {
