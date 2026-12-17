@@ -2,30 +2,61 @@
 'use strict';
 // ALL game rules live here (on the server), so players cannot cheat by editing the app.
 // Everything in this file is "pure": no database, no network. That makes it easy to test.
-// To add a new fish / task / promo code later, edit the tables at the top.
+//
+// TWO CURRENCIES
+//   gold  (state key: coins) - bought with TON / earned from tasks. 10,000 gold = $1. Used ONLY to buy fish and feed.
+//   $POND (state key: pnd)   - produced by fish when they eat. Can be withdrawn. 100,000 $POND = 1 TON (gram).
+//
+// To change a price / reward / limit later, edit the tables at the top.
 
-const MAX_POND = 10;
-const CAP_HOURS = 8; // pond stores up to 8 hours of income
-const MAX_FISH_OWNED = 500;
-const HOUR_MS = 3600000;
+const crypto = require('node:crypto');
 
-// id -> { n: name, p: price, i: coins per hour }
+const MAX_FISH_PER_TYPE = 2; // you can own at most 2 of each fish
+const MAX_FISH = 12; // 6 species x 2
+const MAX_POND = MAX_FISH; // every fish you own swims in the pond (fish are drawn smaller now)
+
+const GOLD_PER_USD = 10000; // 10K gold = $1  (only used for showing prices)
+const POND_PER_TON = 100000; // 100K $POND = 1 gram (TON)
+const MIN_WITHDRAW = 2000; // minimum $POND per withdraw
+const MAX_PENDING_WD = 3; // a player can have at most 3 unpaid withdraw requests
+
+const FEED_COOLDOWN_MS = 30 * 60 * 1000; // a fish can eat once every 30 minutes
+const EAT_MS = 10 * 1000; // fish eats for 10 seconds, then the $POND is ready
+const HAPPY_MS = 3 * 60 * 60 * 1000; // fed (or bought) within the last 3 hours = happy fish, otherwise unhappy
+const AD_MIN_MS = 8 * 1000; // an ad view is only accepted if at least this long passed after "adstart"
+
+// id -> { n: name, p: price in gold }
 const FISH = {
-  clown: { n: 'Clownfish', p: 100, i: 12 },
-  tang: { n: 'Blue Tang', p: 250, i: 30 },
-  turtle: { n: 'Sea Turtle', p: 500, i: 65 },
-  koi: { n: 'Red Koi', p: 1000, i: 140 },
-  puffer: { n: 'Pufferfish', p: 2000, i: 300 },
-  angel: { n: 'Angelfish', p: 4000, i: 650 },
+  clown: { n: 'Clownfish', p: 1000 }, // $0.10
+  tang: { n: 'Blue Tang', p: 3000 }, // $0.30
+  turtle: { n: 'Sea Turtle', p: 7000 }, // $0.70
+  koi: { n: 'Red Koi', p: 15000 }, // $1.50
+  puffer: { n: 'Pufferfish', p: 30000 }, // $3.00
+  angel: { n: 'Angelfish', p: 50000 }, // $5.00
 };
 
-const DAILY = [30, 40, 50, 60, 70, 80, 100];
+// id -> feed
+//   p       price in gold
+//   min/max $POND the fish makes after eating (happy fish -> near max, unhappy fish -> near min)
+//   buyMax  how many you can BUY per day
+//   ads     how many ads = 1 free feed (0 = cannot be claimed with ads)
+//   adMax   how many ads you can watch per day for this feed
+const FEED = {
+  normal: { n: 'Normal Feed', p: 10, min: 5, max: 10, buyMax: 10, ads: 1, adMax: 10 },
+  silver: { n: 'Silver Feed', p: 30, min: 20, max: 40, buyMax: 10, ads: 1, adMax: 10 },
+  platinum: { n: 'Platinum Feed', p: 70, min: 50, max: 120, buyMax: 10, ads: 2, adMax: 10 },
+  diamond: { n: 'Diamond Feed', p: 150, min: 180, max: 250, buyMax: 5, ads: 3, adMax: 10 },
+  crystal: { n: 'Crystal Feed', p: 250, min: 300, max: 450, buyMax: 10, ads: 0, adMax: 0 },
+  legend: { n: 'Legend Feed', p: 500, min: 600, max: 900, buyMax: 10, ads: 0, adMax: 0 },
+};
+
+const DAILY = [30, 40, 50, 60, 70, 80, 100]; // gold
 
 // kind 'manual' = claim right away, 'count' = needs a condition
 const TASKS = {
   news: { reward: 20 },
   feed: { reward: 30, check: (s) => s.fed >= 3 },
-  three: { reward: 60, check: (s) => s.pond.length >= 3 },
+  three: { reward: 60, check: (s) => s.fishes.length >= 3 },
   inv1: { reward: 50, check: (s) => s.friends >= 1 },
   inv3: { reward: 200, check: (s) => s.friends >= 3 },
 };
@@ -45,92 +76,235 @@ const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 const isId = (v) => typeof v === 'string' && /^[a-z0-9_]{1,16}$/.test(v);
 const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
 
+// random number 0..1 (replaceable in tests)
+const rng = { next: () => crypto.randomInt(0, 1000000) / 1000000 };
+
 function fishById(id) {
   if (!isId(id) || !has(FISH, id)) throw new GameError('bad_request', 'Unknown fish');
   return FISH[id];
 }
+function feedById(id) {
+  if (!isId(id) || !has(FEED, id)) throw new GameError('bad_request', 'Unknown feed');
+  return FEED[id];
+}
+
+const newFish = (id, now) => ({ id, b: now, at: 0, until: 0, rw: 0 });
 
 function newState(now) {
   return {
     coins: 300,
-    inv: { clown: 1 },
-    pond: ['clown'],
-    last: now,
+    pnd: 0,
+    fishes: [newFish('clown', now)],
+    feed: { normal: 3 },
+    day: dayOf(now),
+    bought: {},
+    ads: {},
+    adp: {},
+    adt: null,
     done: {},
     fed: 0,
     friends: 0,
     streak: 0,
     lastDay: '',
+    wd: [],
     log: [{ t: now, a: 300, l: 'Welcome gift' }],
   };
 }
 
-function rate(s) {
-  return s.pond.reduce((a, id) => a + (has(FISH, id) ? FISH[id].i : 0), 0);
-}
-const cap = (s) => rate(s) * CAP_HOURS;
-function pending(s, now) {
-  const el = Math.max(0, now - s.last);
-  return Math.min(cap(s), Math.floor((rate(s) * el) / HOUR_MS));
+// Brings an old player document (from before the two-currency update) up to date. Safe to run many times.
+function migrate(s, now) {
+  if (!Array.isArray(s.fishes)) {
+    s.fishes = [];
+    const inv = s.inv && typeof s.inv === 'object' ? s.inv : {};
+    for (const id of Object.keys(FISH)) {
+      const n = Math.min(MAX_FISH_PER_TYPE, Math.max(0, Math.floor(Number(inv[id]) || 0)));
+      for (let k = 0; k < n; k++) s.fishes.push(newFish(id, now || Date.now()));
+    }
+  }
+  delete s.inv;
+  delete s.pond;
+  delete s.last;
+  if (typeof s.pnd !== 'number') s.pnd = 0;
+  if (!s.feed || typeof s.feed !== 'object') s.feed = {};
+  if (!s.bought || typeof s.bought !== 'object') s.bought = {};
+  if (!s.ads || typeof s.ads !== 'object') s.ads = {};
+  if (!s.adp || typeof s.adp !== 'object') s.adp = {};
+  if (!Array.isArray(s.wd)) s.wd = [];
+  if (typeof s.day !== 'string') s.day = '';
+  if (!('adt' in s)) s.adt = null;
+  return s;
 }
 
-function gain(s, amount, label, now) {
-  s.coins += amount;
-  s.log.unshift({ t: now, a: amount, l: label });
+// new day -> daily limits start again
+function dayRoll(s, now) {
+  const d = dayOf(now);
+  if (s.day !== d) {
+    s.day = d;
+    s.bought = {};
+    s.ads = {};
+    s.adp = {};
+    s.adt = null;
+  }
+}
+
+function pushLog(s, amount, label, now, cur) {
+  const e = { t: now, a: amount, l: label };
+  if (cur) e.c = cur;
+  s.log.unshift(e);
   if (s.log.length > 30) s.log.length = 30;
 }
-
-// pay out waiting pond income, then restart the timer (done before any change to the pond)
-function settle(s, now) {
-  const p = pending(s, now);
-  if (p > 0) gain(s, p, 'Pond income', now);
-  s.last = now;
-  return p;
+function gain(s, amount, label, now) {
+  s.coins += amount;
+  pushLog(s, amount, label, now);
 }
+function gainPond(s, amount, label, now) {
+  s.pnd += amount;
+  pushLog(s, amount, label, now, 'p');
+}
+
+// $POND that fish finished making (eating time is over) but the player did not collect yet
+function pending(s, now) {
+  let a = 0;
+  for (const f of s.fishes) if (f.rw > 0 && f.until <= now) a += f.rw;
+  return a;
+}
+function settle(s, now) {
+  let a = 0;
+  for (const f of s.fishes) {
+    if (f.rw > 0 && f.until <= now) {
+      a += f.rw;
+      f.rw = 0;
+    }
+  }
+  if (a > 0) gainPond(s, a, 'Fish reward', now);
+  return a;
+}
+
+const mood = (f, now) => (now - Math.max(f.at, f.b || 0) <= HAPPY_MS ? 'happy' : 'sad');
+const readyAt = (f) => (f.at ? f.at + FEED_COOLDOWN_MS : 0);
 
 // ---------- actions: (state, params, now) -> message string ----------
 
 function buy(s, p, now) {
   const f = fishById(p.id);
-  const n = p.qty;
-  if (!Number.isInteger(n) || n < 1 || n > 10) throw new GameError('bad_request', 'Bad quantity');
-  const owned = Object.values(s.inv).reduce((a, b) => a + b, 0);
-  if (owned + n > MAX_FISH_OWNED) throw new GameError('limit', 'Fish limit reached');
+  const n = p.qty === undefined ? 1 : p.qty;
+  if (!Number.isInteger(n) || n < 1 || n > MAX_FISH_PER_TYPE) throw new GameError('bad_request', 'Bad quantity');
+  const have = s.fishes.filter((x) => x.id === p.id).length;
+  if (have + n > MAX_FISH_PER_TYPE) throw new GameError('limit', 'You can own only 2 of each fish');
   const cost = f.p * n;
   if (s.coins < cost) throw new GameError('no_coins', 'Not enough coins');
-  settle(s, now);
   gain(s, -cost, 'Purchase · ' + f.n + (n > 1 ? ' ×' + n : ''), now);
-  s.inv[p.id] = (s.inv[p.id] || 0) + n;
-  const room = MAX_POND - s.pond.length;
-  for (let k = 0; k < Math.min(n, room); k++) s.pond.push(p.id);
-  return n > room ? 'Pond is full – extra fish wait in your tank' : 'Bought ' + f.n;
+  for (let k = 0; k < n; k++) s.fishes.push(newFish(p.id, now));
+  return 'Bought ' + f.n;
 }
 
-function put(s, p, now) {
-  fishById(p.id);
-  const inPond = s.pond.filter((x) => x === p.id).length;
-  if ((s.inv[p.id] || 0) <= inPond) throw new GameError('no_spare', 'No spare fish');
-  if (s.pond.length >= MAX_POND) throw new GameError('pond_full', 'The pond holds 10 fish');
-  settle(s, now);
-  s.pond.push(p.id);
+function buyfeed(s, p, now) {
+  const f = feedById(p.id);
+  const n = p.qty === undefined ? 1 : p.qty;
+  if (!Number.isInteger(n) || n < 1 || n > 10) throw new GameError('bad_request', 'Bad quantity');
+  dayRoll(s, now);
+  const done = s.bought[p.id] || 0;
+  if (done + n > f.buyMax) throw new GameError('limit', 'Daily buy limit reached');
+  const cost = f.p * n;
+  if (s.coins < cost) throw new GameError('no_coins', 'Not enough coins');
+  gain(s, -cost, 'Purchase · ' + f.n + (n > 1 ? ' ×' + n : ''), now);
+  s.bought[p.id] = done + n;
+  s.feed[p.id] = (s.feed[p.id] || 0) + n;
+  return 'Bought ' + f.n;
+}
+
+// Step 1 of watching an ad: the server writes down WHEN the ad started.
+function adstart(s, p, now) {
+  const f = feedById(p.id);
+  if (!f.ads) throw new GameError('bad_request', 'This feed cannot be claimed with ads');
+  dayRoll(s, now);
+  if ((s.ads[p.id] || 0) >= f.adMax) throw new GameError('limit', 'Daily ad limit reached');
+  s.adt = { id: p.id, at: now };
   return '';
 }
 
-function out(s, p, now) {
-  fishById(p.id);
-  const i = s.pond.indexOf(p.id);
-  if (i < 0) throw new GameError('not_in_pond', 'That fish is not in the pond');
-  settle(s, now);
-  s.pond.splice(i, 1);
-  return '';
+// Step 2: the ad finished. Accepted only if an ad was started, and enough time passed since then.
+function adview(s, p, now) {
+  const f = feedById(p.id);
+  if (!f.ads) throw new GameError('bad_request', 'This feed cannot be claimed with ads');
+  dayRoll(s, now);
+  const t = s.adt;
+  if (!t || t.id !== p.id) throw new GameError('no_ad', 'Start the ad first');
+  if (now - t.at < AD_MIN_MS) {
+    s.adt = null;
+    throw new GameError('ad_fast', 'Ad was not watched fully');
+  }
+  s.adt = null;
+  if ((s.ads[p.id] || 0) >= f.adMax) throw new GameError('limit', 'Daily ad limit reached');
+  s.ads[p.id] = (s.ads[p.id] || 0) + 1;
+  s.adp[p.id] = (s.adp[p.id] || 0) + 1;
+  if (s.adp[p.id] >= f.ads) {
+    s.adp[p.id] = 0;
+    s.feed[p.id] = (s.feed[p.id] || 0) + 1;
+    return 'Free ' + f.n + ' received';
+  }
+  return 'Ad ' + s.adp[p.id] + '/' + f.ads;
+}
+
+// give one feed to one fish. The fish eats for 10 seconds, then makes $POND.
+function feedfish(s, p, now) {
+  const f = feedById(p.id);
+  const i = p.fish;
+  if (!Number.isInteger(i) || i < 0 || i >= s.fishes.length) throw new GameError('bad_request', 'Unknown fish');
+  const fish = s.fishes[i];
+  if (fish.at && now < readyAt(fish)) throw new GameError('not_hungry', 'This fish is not hungry yet');
+  if ((s.feed[p.id] || 0) < 1) throw new GameError('no_feed', 'You have no ' + f.n);
+  settle(s, now); // pay out anything that is already finished
+  // happy fish: the better of two rolls, unhappy fish: the worse of two rolls
+  const a = rng.next(), b = rng.next();
+  const r = mood(fish, now) === 'happy' ? Math.max(a, b) : Math.min(a, b);
+  fish.rw = f.min + Math.round((f.max - f.min) * r);
+  fish.at = now;
+  fish.until = now + EAT_MS;
+  s.feed[p.id] -= 1;
+  s.fed = Math.min(3, (s.fed || 0) + 1);
+  return 'Yum!';
 }
 
 function collect(s, p, now) {
-  const amount = pending(s, now);
+  const amount = settle(s, now);
   if (!amount) throw new GameError('nothing', 'Nothing to collect yet');
-  gain(s, amount, 'Pond income', now);
-  s.last = now;
-  return '+' + amount + ' coins';
+  return '+' + amount + ' POND';
+}
+
+function withdraw(s, p, now) {
+  const amount = p.amount;
+  if (!Number.isInteger(amount) || amount < MIN_WITHDRAW) throw new GameError('bad_request', 'Minimum withdraw is ' + MIN_WITHDRAW + ' POND');
+  const addr = typeof p.address === 'string' ? p.address.trim() : '';
+  const ok = /^[A-Za-z0-9_-]{48}$/.test(addr) || /^-?[0-9]:[0-9a-fA-F]{64}$/.test(addr);
+  if (!ok) throw new GameError('bad_address', 'Invalid TON wallet address');
+  settle(s, now);
+  if (s.pnd < amount) throw new GameError('no_pond', 'Not enough POND');
+  if (s.wd.filter((w) => w.st === 'pending').length >= MAX_PENDING_WD) throw new GameError('limit', 'Wait until your earlier withdraw requests are paid');
+  s.pnd -= amount;
+  pushLog(s, -amount, 'Withdraw', now, 'p');
+  s.wd.unshift({ id: 'w' + now, t: now, amt: amount, ton: amount / POND_PER_TON, addr, st: 'pending' });
+  if (s.wd.length > 40) s.wd.length = 40;
+  return 'Withdraw request sent';
+}
+
+// Deposit: credit coins for TON payments found on the blockchain.
+// IMPORTANT: p.txs / p.rate are built by the SERVER (api-routes.js), never taken from the player's request.
+function checkdep(s, p, now) {
+  const txs = Array.isArray(p.txs) ? p.txs : [];
+  const rate = Number(p.rate) || 0;
+  if (!Array.isArray(s.depSeen)) s.depSeen = [];
+  let total = 0;
+  for (const t of txs) {
+    if (!t || typeof t.hash !== 'string' || s.depSeen.includes(t.hash)) continue;
+    s.depSeen.push(t.hash);
+    const coins = Math.floor((Number(t.nano) / 1e9) * rate);
+    if (coins >= 1) total += coins;
+  }
+  if (s.depSeen.length > 200) s.depSeen.splice(0, s.depSeen.length - 200);
+  if (total <= 0) throw new GameError('nothing', 'No new payment found yet');
+  gain(s, total, 'Deposit', now);
+  return '+' + total + ' coins';
 }
 
 function daily(s, p, now) {
@@ -153,10 +327,6 @@ function task(s, p, now) {
     gain(s, t.reward, 'Task reward', now);
     return '+' + t.reward + ' coins';
   }
-  if (p.id === 'feed') {
-    s.fed = Math.min(3, s.fed + 1);
-    return 'Yum! ' + s.fed + '/3';
-  }
   if (p.id === 'news') {
     // NOTE: honor system for now. Later we can verify channel membership with the bot.
     s.done.news = 1;
@@ -178,16 +348,15 @@ function promo(s, p, now) {
 
 // reward for the person who invited a new player
 function creditReferral(s, now) {
-  settle(s, now);
   s.friends += 1;
   gain(s, REFERRAL.coins, 'Friend joined', now);
-  s.inv[REFERRAL.fish] = (s.inv[REFERRAL.fish] || 0) + 1;
-  if (s.pond.length < MAX_POND) s.pond.push(REFERRAL.fish);
+  const have = s.fishes.filter((x) => x.id === REFERRAL.fish).length;
+  if (have < MAX_FISH_PER_TYPE) s.fishes.push(newFish(REFERRAL.fish, now));
 }
 
-const ACTIONS = { buy, put, out, collect, daily, task, promo };
+const ACTIONS = { buy, buyfeed, adstart, adview, feedfish, collect, withdraw, daily, task, promo, checkdep };
 
-const STATE_KEYS = ['coins', 'inv', 'pond', 'last', 'done', 'fed', 'friends', 'streak', 'lastDay', 'log'];
+const STATE_KEYS = ['coins', 'pnd', 'fishes', 'feed', 'day', 'bought', 'ads', 'adp', 'done', 'fed', 'friends', 'streak', 'lastDay', 'wd', 'log'];
 
 function publicState(doc) {
   const o = {};
@@ -195,11 +364,23 @@ function publicState(doc) {
   return o;
 }
 
-function publicConfig() {
+// extra = { deposit: {address, rate} | null, adsOn: boolean }
+function publicConfig(extra) {
+  extra = extra || {};
   return {
+    deposit: extra.deposit || null,
+    adsOn: !!extra.adsOn,
+    maxFish: MAX_FISH,
     maxPond: MAX_POND,
-    capHours: CAP_HOURS,
-    catalog: Object.entries(FISH).map(([id, f]) => ({ id, n: f.n, p: f.p, i: f.i })),
+    perType: MAX_FISH_PER_TYPE,
+    goldPerUsd: GOLD_PER_USD,
+    pondPerTon: POND_PER_TON,
+    minWithdraw: MIN_WITHDRAW,
+    cooldownMs: FEED_COOLDOWN_MS,
+    eatMs: EAT_MS,
+    happyMs: HAPPY_MS,
+    catalog: Object.entries(FISH).map(([id, f]) => ({ id, n: f.n, p: f.p })),
+    feeds: Object.entries(FEED).map(([id, f]) => ({ id, n: f.n, p: f.p, min: f.min, max: f.max, buyMax: f.buyMax, ads: f.ads, adMax: f.adMax })),
     daily: DAILY,
     tasks: Object.entries(TASKS).map(([id, t]) => ({ id, reward: t.reward })),
     referral: REFERRAL,
@@ -210,12 +391,18 @@ module.exports = {
   GameError,
   ACTIONS,
   FISH,
+  FEED,
   MAX_POND,
+  MAX_FISH,
+  MIN_WITHDRAW,
+  POND_PER_TON,
+  rng,
   newState,
-  rate,
-  cap,
+  migrate,
+  dayRoll,
   pending,
   settle,
+  mood,
   creditReferral,
   publicState,
   publicConfig,
