@@ -294,13 +294,23 @@ function checkdep(s, p, now) {
   const txs = Array.isArray(p.txs) ? p.txs : [];
   const rate = Number(p.rate) || 0;
   if (!Array.isArray(s.depSeen)) s.depSeen = [];
+  if (!Array.isArray(s.deps)) s.deps = [];
   let total = 0;
   for (const t of txs) {
     if (!t || typeof t.hash !== 'string' || s.depSeen.includes(t.hash)) continue;
     s.depSeen.push(t.hash);
-    const coins = Math.floor((Number(t.nano) / 1e9) * rate);
-    if (coins >= 1) total += coins;
+    const ton = Number(t.nano) / 1e9;
+    const coins = Math.floor(ton * rate);
+    if (coins >= 1) {
+      total += coins;
+      // deposit record (the last 30 stay on the player, the totals are kept for ever)
+      s.deps.unshift({ t: now, h: t.hash.slice(0, 16), ton: Math.round(ton * 1e9) / 1e9, gold: coins });
+      s.depN = (s.depN || 0) + 1;
+      s.depTon = Math.round(((s.depTon || 0) + ton) * 1e9) / 1e9;
+      s.depGold = (s.depGold || 0) + coins;
+    }
   }
+  if (s.deps.length > 30) s.deps.length = 30;
   if (s.depSeen.length > 200) s.depSeen.splice(0, s.depSeen.length - 200);
   if (total <= 0) throw new GameError('nothing', 'No new payment found yet');
   gain(s, total, 'Deposit', now);
@@ -354,9 +364,113 @@ function creditReferral(s, now) {
   if (have < MAX_FISH_PER_TYPE) s.fishes.push(newFish(REFERRAL.fish, now));
 }
 
+// ---------- admin operations (used by the Telegram admin bot, lib-admin.js) ----------
+// They only change the player document; saving / retrying is done by mutate() in lib-store.js.
+
+// actions a LOCKED account cannot do (it can still open the game, look around and top up gold)
+const LOCK_BLOCKED = ['feedfish', 'collect', 'withdraw', 'adstart', 'adview', 'daily', 'task', 'promo'];
+
+const findWd = (s, wid) => (Array.isArray(s.wd) ? s.wd.find((w) => w.id === wid) : null) || null;
+function needWd(s, wid, states) {
+  const w = findWd(s, wid);
+  if (!w) throw new GameError('no_wd', 'Withdrawal not found');
+  if (!states.includes(w.st)) throw new GameError('wd_state', 'Withdrawal is already ' + w.st);
+  return w;
+}
+// pending -> paying (taken for auto-pay: nobody else can pay it at the same time)
+function wdStartPay(s, wid, now) {
+  const w = needWd(s, wid, ['pending']);
+  w.st = 'paying';
+  w.payAt = now;
+  return w;
+}
+// auto-pay failed and nothing was sent: back to pending so the admin can retry
+function wdBack(s, wid, err) {
+  const w = needWd(s, wid, ['paying']);
+  w.st = 'pending';
+  w.err = String(err || '').slice(0, 200);
+  return w;
+}
+// auto-pay result unknown: the admin must look at the payout wallet
+function wdUnclear(s, wid, err) {
+  const w = needWd(s, wid, ['paying']);
+  w.st = 'unclear';
+  w.err = String(err || '').slice(0, 200);
+  return w;
+}
+function wdPaid(s, wid, info, now) {
+  const w = needWd(s, wid, ['pending', 'paying', 'unclear']);
+  w.st = 'paid';
+  w.paidAt = now;
+  w.by = info && info.by ? info.by : 'manual';
+  if (info && info.tx) w.tx = String(info.tx).slice(0, 80);
+  delete w.err;
+  return w;
+}
+function wdReject(s, wid, refund, reason, now) {
+  const w = needWd(s, wid, ['pending', 'unclear']);
+  if (refund) {
+    s.pnd += w.amt;
+    pushLog(s, w.amt, 'Withdraw refund', now, 'p');
+  }
+  w.st = 'rejected';
+  w.processedAt = now;
+  w.refunded = !!refund;
+  w.reason = String(reason || '').slice(0, 80);
+  return w;
+}
+function setLock(s, on, reason, now) {
+  if (on) {
+    s.locked = true;
+    s.lockedAt = now;
+    s.lockedReason = String(reason || 'admin').slice(0, 60);
+  } else {
+    s.locked = false;
+    delete s.lockedAt;
+    delete s.lockedReason;
+  }
+}
+// ban: pending withdrawals are rejected and refunded (the money stays in the banned account)
+function setBan(s, on, now) {
+  if (on) {
+    let n = 0;
+    for (const w of s.wd) if (w.st === 'pending') { wdReject(s, w.id, true, 'banned', now); n++; }
+    s.banned = true;
+    s.bannedAt = new Date(now); // starts the 60 day auto-delete (see lib-dbhealth.js)
+    return n;
+  }
+  s.banned = false;
+  delete s.bannedAt;
+  return 0;
+}
+// scam: reject every open withdrawal WITHOUT refund, take all balances, ban for ever
+function scamPlayer(s, now) {
+  let n = 0;
+  for (const w of s.wd) if (w.st === 'pending' || w.st === 'unclear') { wdReject(s, w.id, false, 'scam', now); n++; }
+  const seized = { coins: s.coins, pnd: s.pnd };
+  s.coins = 0;
+  s.pnd = 0;
+  for (const f of s.fishes) f.rw = 0;
+  s.banned = true;
+  s.bannedAt = new Date(now);
+  s.scam = true;
+  return { seized, rejected: n };
+}
+// give (or take, negative amount) gold or $POND
+function adminGive(s, cur, amount, now) {
+  if (!Number.isInteger(amount) || amount === 0 || Math.abs(amount) > 1e9) throw new GameError('bad_request', 'Bad amount');
+  if (cur === 'gold') {
+    if (s.coins + amount < 0) throw new GameError('no_coins', 'Player has only ' + s.coins + ' gold');
+    gain(s, amount, 'Admin gift', now);
+  } else if (cur === 'pond') {
+    if (s.pnd + amount < 0) throw new GameError('no_pond', 'Player has only ' + s.pnd + ' POND');
+    gainPond(s, amount, 'Admin gift', now);
+  } else throw new GameError('bad_request', 'Bad currency');
+}
+
 const ACTIONS = { buy, buyfeed, adstart, adview, feedfish, collect, withdraw, daily, task, promo, checkdep };
 
-const STATE_KEYS = ['coins', 'pnd', 'fishes', 'feed', 'day', 'bought', 'ads', 'adp', 'done', 'fed', 'friends', 'streak', 'lastDay', 'wd', 'log'];
+const STATE_KEYS = ['locked', 'deps', 'coins', 'pnd', 'fishes', 'feed', 'day', 'bought', 'ads', 'adp', 'done', 'fed', 'friends', 'streak', 'lastDay', 'wd', 'log'];
 
 function publicState(doc) {
   const o = {};
@@ -370,6 +484,7 @@ function publicConfig(extra) {
   return {
     deposit: extra.deposit || null,
     adsOn: !!extra.adsOn,
+    withdrawOn: extra.withdrawOn !== false,
     maxFish: MAX_FISH,
     maxPond: MAX_POND,
     perType: MAX_FISH_PER_TYPE,
@@ -397,6 +512,17 @@ module.exports = {
   MIN_WITHDRAW,
   POND_PER_TON,
   rng,
+  LOCK_BLOCKED,
+  findWd,
+  wdStartPay,
+  wdBack,
+  wdUnclear,
+  wdPaid,
+  wdReject,
+  setLock,
+  setBan,
+  scamPlayer,
+  adminGive,
   newState,
   migrate,
   dayRoll,
