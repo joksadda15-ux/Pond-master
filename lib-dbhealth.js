@@ -22,8 +22,9 @@ const INDEX_SPECS = [
     overdue: (t) => ({ gc: true, seenAt: { $lt: t(game.IDLE_DELETE_DAYS * DAY) } }) },
   // Tasks page (collections `tasks` and `taskOrders`, see lib-tasks.js)
   { coll: 'tasks', label: 'task lists', key: { cat: 1, on: 1, at: -1 } },
-  { coll: 'tasks', label: 'finished player tasks (5d after they are full)', key: { doneAt: 1 }, opts: { expireAfterSeconds: 5 * DAY, partialFilterExpression: { usr: true } }, ttl: true,
-    overdue: (t) => ({ usr: true, doneAt: { $lt: t(5 * DAY) } }) },
+  // A task that reached its limit (every slot used) is hidden at once and its data is deleted 15 days later (admin + player tasks).
+  { coll: 'tasks', label: 'finished tasks (15d after they are full)', key: { doneAt: 1 }, opts: { expireAfterSeconds: game.TASK_KEEP_DAYS * DAY }, ttl: true,
+    overdue: (t) => ({ doneAt: { $lt: t(game.TASK_KEEP_DAYS * DAY) } }) },
   { coll: 'taskOrders', label: 'task orders (30d after paid / cancelled)', key: { ttlAt: 1 }, opts: { expireAfterSeconds: 30 * DAY }, ttl: true,
     overdue: (t) => ({ ttlAt: { $lt: t(30 * DAY) } }) },
   { coll: 'taskOrders', label: 'task orders by player', key: { uid: 1, status: 1 } },
