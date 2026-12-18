@@ -244,7 +244,7 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
       return send(res, 200, {
         ok: true,
         now,
-        me: { id: doc._id, name: doc.name, username: doc.username },
+        me: { id: doc._id, name: doc.name, username: doc.username, joined: doc.created, vip: (doc.depN || 0) > 0 },
         config: Object.assign(game.publicConfig({
           deposit: cfg.depositAddress && S.depositOn ? { address: cfg.depositAddress, rate: S.goldPerTon } : null,
           adsOn: cfg.adsEnabled,
