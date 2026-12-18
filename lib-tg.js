@@ -40,4 +40,26 @@ const edit = (chatId, msgId, text, extra) =>
   tgApi('editMessageText', Object.assign({ chat_id: chatId, message_id: msgId, text, parse_mode: 'HTML', disable_web_page_preview: true }, extra || {}));
 const answer = (id, text) => tgApi('answerCallbackQuery', { callback_query_id: id, text: text || '' });
 
-module.exports = { init, setTransport, tgApi, send, edit, answer, esc };
+// is this Telegram user a member of the channel / group?  (needs the bot to be admin there)
+async function isMember(userId, chat) {
+  const r = await tgApi('getChatMember', { chat_id: chat, user_id: Number(userId) });
+  if (!r || !r.ok || !r.result) return false;
+  const st = r.result.status;
+  return st === 'member' || st === 'administrator' || st === 'creator' || (st === 'restricted' && r.result.is_member === true);
+}
+// is the bot an admin of that channel / group?  -> { ok:true, title } | { ok:false, error }
+let botId = 0;
+async function botIsAdmin(chat) {
+  if (!botId) {
+    const me = await tgApi('getMe', {});
+    if (!me || !me.ok) return { ok: false, error: 'server_error' };
+    botId = me.result.id;
+  }
+  const r = await tgApi('getChatMember', { chat_id: chat, user_id: botId });
+  if (!r || !r.ok || !r.result) return { ok: false, error: 'channel_not_found' };
+  if (r.result.status !== 'administrator' && r.result.status !== 'creator') return { ok: false, error: 'bot_not_admin' };
+  const c = await tgApi('getChat', { chat_id: chat });
+  return { ok: true, title: (c && c.ok && c.result && c.result.title) || '' };
+}
+
+module.exports = { init, setTransport, tgApi, send, edit, answer, esc, isMember, botIsAdmin };
