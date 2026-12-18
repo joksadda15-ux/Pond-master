@@ -33,6 +33,27 @@ async function tgApi(method, body) {
   }
 }
 
+// download a file that was sent to the bot (a photo). Returns a Buffer, or null if it is missing / too big / Telegram is slow.
+async function downloadFile(fileId, maxBytes) {
+  const info = await tgApi('getFile', { file_id: fileId });
+  if (!info || !info.ok || !info.result || !info.result.file_path) return null;
+  if (transport) return transport('download', { path: info.result.file_path, mime: mimeOf(info.result.file_path) });
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 10000);
+  try {
+    const res = await fetch('https://api.telegram.org/file/bot' + token + '/' + info.result.file_path, { signal: ctrl.signal });
+    if (!res.ok) return null;
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (maxBytes && buf.length > maxBytes) return null;
+    return { buf, mime: mimeOf(info.result.file_path) };
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+const mimeOf = (path) => (/\.png$/i.test(path) ? 'image/png' : /\.webp$/i.test(path) ? 'image/webp' : 'image/jpeg');
+
 const esc = (v) => String(v == null ? '' : v).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
 
 const send = (chatId, text, extra) => tgApi('sendMessage', Object.assign({ chat_id: chatId, text, parse_mode: 'HTML', disable_web_page_preview: true }, extra || {}));
@@ -62,4 +83,4 @@ async function botIsAdmin(chat) {
   return { ok: true, title: (c && c.ok && c.result && c.result.title) || '' };
 }
 
-module.exports = { init, setTransport, tgApi, send, edit, answer, esc, isMember, botIsAdmin };
+module.exports = { init, setTransport, tgApi, send, edit, answer, esc, isMember, botIsAdmin, downloadFile };
