@@ -4,6 +4,7 @@
 // whether the auto-delete of banned players works, and a few "is the data sane?" checks.
 // "Fix" only creates / repairs indexes. It never edits or deletes player data by itself.
 
+const game = require('./lib-game');
 const DAY = 86400;
 const FREE_LIMIT_MB = 512;
 
@@ -13,7 +14,19 @@ const INDEX_SPECS = [
   { label: 'newest players', key: { created: -1 } },
   { label: 'last seen', key: { seen: -1 } },
   { label: 'locked accounts', key: { locked: 1 }, opts: { partialFilterExpression: { locked: true } } },
-  { label: 'banned players auto-delete (60d)', key: { bannedAt: 1 }, opts: { expireAfterSeconds: 60 * DAY, partialFilterExpression: { banned: true } }, ttl: true },
+  // TTL = MongoDB deletes the player by itself after the time. "overdue" = documents that should already be gone
+  // (t(secs) = the date that long ago, plus 2 hours of grace for MongoDB's 60-second sweeper). Days come from lib-game.js.
+  { label: 'banned players (60d after ban)', key: { bannedAt: 1 }, opts: { expireAfterSeconds: game.BANNED_DELETE_DAYS * DAY, partialFilterExpression: { banned: true } }, ttl: true,
+    overdue: (t) => ({ banned: true, bannedAt: { $lt: t(game.BANNED_DELETE_DAYS * DAY) } }) },
+  { label: 'empty inactive accounts (90d without opening the game)', key: { seenAt: 1 }, opts: { expireAfterSeconds: game.IDLE_DELETE_DAYS * DAY, partialFilterExpression: { gc: true } }, ttl: true,
+    overdue: (t) => ({ gc: true, seenAt: { $lt: t(game.IDLE_DELETE_DAYS * DAY) } }) },
+  // Tasks page (collections `tasks` and `taskOrders`, see lib-tasks.js)
+  { coll: 'tasks', label: 'task lists', key: { cat: 1, on: 1, at: -1 } },
+  { coll: 'tasks', label: 'finished player tasks (5d after they are full)', key: { doneAt: 1 }, opts: { expireAfterSeconds: 5 * DAY, partialFilterExpression: { usr: true } }, ttl: true,
+    overdue: (t) => ({ usr: true, doneAt: { $lt: t(5 * DAY) } }) },
+  { coll: 'taskOrders', label: 'task orders (30d after paid / cancelled)', key: { ttlAt: 1 }, opts: { expireAfterSeconds: 30 * DAY }, ttl: true,
+    overdue: (t) => ({ ttlAt: { $lt: t(30 * DAY) } }) },
+  { coll: 'taskOrders', label: 'task orders by player', key: { uid: 1, status: 1 } },
 ];
 
 const same = (a, b) => JSON.stringify(a || null) === JSON.stringify(b || null);
@@ -69,7 +82,7 @@ async function healthReport(store, now) {
 
   // 3. collections
   const sizes = [];
-  for (const n of ['players', 'botSettings']) {
+  for (const n of ['players', 'tasks', 'taskOrders', 'botSettings']) {
     try {
       const s = await db.command({ collStats: n });
       sizes.push(`• ${n}: ${fmtMb((s.storageSize || 0) + (s.totalIndexSize || 0))} · ${(s.count || 0).toLocaleString('en')} docs${s.count ? ' · avg ' + Math.round(s.avgObjSize || 0) + ' B' : ''}`);
@@ -77,24 +90,43 @@ async function healthReport(store, now) {
   }
   if (sizes.length) lines.push('📚 <b>Collections</b>\n' + sizes.join('\n'));
 
-  // 4. indexes
-  let idx = [];
-  try { idx = await col.listIndexes().toArray(); } catch { /* ignore */ }
+  // 4. indexes (each spec says which collection it belongs to; default = players)
+  const idxOf = {};
+  const colOf = (sp) => (sp.coll ? db.collection(sp.coll) : col);
+  for (const sp of INDEX_SPECS) {
+    const k = sp.coll || 'players';
+    if (!idxOf[k]) { try { idxOf[k] = await colOf(sp).listIndexes().toArray(); } catch { idxOf[k] = []; } }
+  }
+  const idx = idxOf.players || [];
   const il = [];
   let needFix = false;
-  for (const sp of INDEX_SPECS) {
-    const j = judgeIndex(sp, idx);
+  for (const sp of INDEX_SPECS.filter((x) => !x.ttl)) {
+    const j = judgeIndex(sp, idxOf[sp.coll || 'players']);
     if (j.state === 'ok') il.push('✅ ' + sp.label);
     else { il.push((j.state === 'missing' ? '❌ ' : '⚠️ ') + sp.label + ' — ' + (j.state === 'missing' ? 'index missing' : j.why)); bad++; needFix = true; }
   }
   lines.push('🔎 <b>Indexes</b>\n' + il.join('\n'));
 
-  // 5. banned players that should already be gone (TTL works?)
+  // 5. TTL auto-delete: is every TTL index correct, and is anything overdue (= the TTL is NOT working)?
+  const tt = (secs) => new Date(now - secs * 1000 - 2 * 3600 * 1000);
+  const tl = [];
+  for (const sp of INDEX_SPECS.filter((x) => x.ttl)) {
+    const j = judgeIndex(sp, idxOf[sp.coll || 'players']);
+    let icon = '✅', note = '';
+    if (j.state !== 'ok') { icon = j.state === 'missing' ? '❌' : '⚠️'; note = j.state === 'missing' ? 'index missing' : j.why; bad++; needFix = true; }
+    try {
+      const over = await colOf(sp).countDocuments(sp.overdue(tt));
+      if (over > 0) { icon = '🔴'; note = `${over.toLocaleString('en')} overdue, should already be deleted` + (note ? ' · ' + note : ''); bad++; needFix = true; }
+    } catch { /* ignore */ }
+    tl.push(`${icon} ${sp.label}${note ? ' — ' + note : ''}`);
+  }
   try {
-    const over = await col.countDocuments({ banned: true, bannedAt: { $lt: new Date(now - 60 * DAY * 1000 - 2 * 3600 * 1000) } });
-    if (over > 0) { lines.push(`🧹 <b>Auto-delete:</b> 🔴 ${over} banned player(s) are overdue (should be deleted already)`); bad++; needFix = true; }
-    else lines.push('🧹 <b>Auto-delete of banned players:</b> ✅ nothing overdue');
+    const n = await store.untracked();
+    if (n > 0) { tl.push(`⚠️ ${n.toLocaleString('en')} old player(s) are not tracked yet — tap 🔧 Fix to start the clock (empty accounts idle 90+ days are then deleted)`); warn++; needFix = true; }
+    const gc = await col.countDocuments({ gc: true });
+    tl.push(`<i>${gc.toLocaleString('en')} empty account(s) can expire if they stay away 90 days</i>`);
   } catch { /* ignore */ }
+  lines.push('🧹 <b>TTL auto-delete</b>\n' + tl.join('\n'));
 
   // 6. data sanity + stuck withdrawals
   const checks = [];
@@ -131,17 +163,17 @@ async function healthReport(store, now) {
 
 // create / correct the indexes. Only indexes are touched.
 async function repairIndexes(store) {
-  const col = store.col;
   const out = [];
-  let idx = [];
-  try { idx = await col.listIndexes().toArray(); } catch { /* new collection */ }
   for (const sp of INDEX_SPECS) {
     try {
+      const col = sp.coll ? store.db.collection(sp.coll) : store.col;
+      let idx = [];
+      try { idx = await col.listIndexes().toArray(); } catch { /* new collection */ }
       const j = judgeIndex(sp, idx);
       if (j.state === 'ok') { out.push('✅ ' + sp.label + ': already correct'); continue; }
       if (j.state === 'wrong') {
         if (sp.ttl && same(idx.find((i) => i.name === j.name).partialFilterExpression, sp.opts.partialFilterExpression) && idx.find((i) => i.name === j.name).expireAfterSeconds != null) {
-          await store.db.command({ collMod: 'players', index: { name: j.name, expireAfterSeconds: sp.opts.expireAfterSeconds } });
+          await store.db.command({ collMod: sp.coll || 'players', index: { name: j.name, expireAfterSeconds: sp.opts.expireAfterSeconds } });
           out.push('🔧 ' + sp.label + ': time corrected');
           continue;
         }
@@ -152,6 +184,12 @@ async function repairIndexes(store) {
     } catch (e) {
       out.push('❌ ' + sp.label + ': ' + String(e.message).slice(0, 80));
     }
+  }
+  try {
+    const r = await store.backfillTtl();
+    out.push(`🔧 TTL tracking: ${r.seenAt} player(s) got a last-seen date, ${r.gc} got the empty-account flag`);
+  } catch (e) {
+    out.push('❌ TTL tracking: ' + String(e.message).slice(0, 80));
   }
   return out;
 }
