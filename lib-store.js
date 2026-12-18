@@ -97,7 +97,56 @@ class MemStore {
   async userIds(limit, skip) {
     return this._all().map((d) => d._id).slice(skip || 0, (skip || 0) + limit);
   }
+  // ---- tasks + task orders (same names in MongoStore) ----
+  _tm() { return (this.tasks = this.tasks || new Map()); }
+  _om() { return (this.orders = this.orders || new Map()); }
+  async taskInsert(t) { this._tm().set(t._id, JSON.parse(JSON.stringify(t))); }
+  async taskGet(id) { const t = this._tm().get(id); return t ? JSON.parse(JSON.stringify(t)) : null; }
+  async taskDelete(id) { this._tm().delete(id); }
+  async taskSet(id, patch) { const t = this._tm().get(id); if (t) Object.assign(t, JSON.parse(JSON.stringify(patch))); }
+  async tasksActive(cat, limit) {
+    return [...this._tm().values()].filter((t) => t.on && t.cat === cat).sort((a, b) => String(b.at).localeCompare(String(a.at))).slice(0, limit).map((t) => JSON.parse(JSON.stringify(t)));
+  }
+  async tasksFind(filter, limit, skip) {
+    const f = filter || {};
+    return [...this._tm().values()].filter((t) => (!f.cat || t.cat === f.cat) && (!f.by || t.by === f.by) && (f.on === undefined || !!t.on === f.on)).sort((a, b) => String(b.at).localeCompare(String(a.at))).slice(skip || 0, (skip || 0) + limit).map((t) => JSON.parse(JSON.stringify(t)));
+  }
+  async tasksCount(filter) { return (await this.tasksFind(filter, 1e9, 0)).length; }
+  // take one slot of a task (atomic). Returns the task, or null if it is off / full.
+  async taskTake(id) {
+    const t = this._tm().get(id);
+    if (!t || !t.on || (t.max && t.done >= t.max)) return null;
+    t.done = (t.done || 0) + 1;
+    if (t.max && t.done >= t.max) { t.on = false; t.doneAt = new Date().toISOString(); }
+    return JSON.parse(JSON.stringify(t));
+  }
+  async taskGive(id) {
+    const t = this._tm().get(id);
+    if (!t) return;
+    if (t.doneAt) { t.on = true; delete t.doneAt; }
+    t.done = Math.max(0, (t.done || 0) - 1);
+  }
+  async ordInsert(o) { this._om().set(o._id, JSON.parse(JSON.stringify(o))); }
+  async ordGet(id) { const o = this._om().get(id); return o ? JSON.parse(JSON.stringify(o)) : null; }
+  async ordPending(uid, since) {
+    const a = [...this._om().values()].filter((o) => o.uid === uid && o.status === 'pending' && o.createdAt >= since).sort((x, y) => y.createdAt - x.createdAt);
+    return a[0] ? JSON.parse(JSON.stringify(a[0])) : null;
+  }
+  async ordHasTx(hash) { return [...this._om().values()].some((o) => o.txHash === hash); }
+  // pending -> paid / cancelled (atomic). Returns the order, or null if it was not pending.
+  async ordResolve(id, status, patch) {
+    const o = this._om().get(id);
+    if (!o || o.status !== 'pending') return null;
+    Object.assign(o, patch || {}, { status });
+    return JSON.parse(JSON.stringify(o));
+  }
   async ensureIndexes() {}
+  async untracked() {
+    return 0;
+  }
+  async backfillTtl() {
+    return { seenAt: 0, gc: 0 };
+  }
   async paidSince(since, by) {
     let ton = 0;
     for (const d of this._all()) for (const w of d.wd || []) if (w.st === 'paid' && w.paidAt >= since && (!by || w.by === by)) ton += w.ton;
@@ -149,7 +198,72 @@ class MongoStore {
   // indexes the game and the admin panel need (safe to run on every start)
   async ensureIndexes() {
     const { INDEX_SPECS } = require('./lib-dbhealth');
-    for (const sp of INDEX_SPECS) await this.col.createIndex(sp.key, sp.opts || {}).catch(() => {});
+    for (const sp of INDEX_SPECS) await (sp.coll ? this.db.collection(sp.coll) : this.col).createIndex(sp.key, sp.opts || {}).catch(() => {});
+  }
+
+  // ---- tasks + task orders (collections `tasks` and `taskOrders`) ----
+  get tasks() { return this.db.collection('tasks'); }
+  get orders() { return this.db.collection('taskOrders'); }
+  async taskInsert(t) { await this.tasks.insertOne(t); }
+  async taskGet(id) { return this.tasks.findOne({ _id: id }); }
+  async taskDelete(id) { await this.tasks.deleteOne({ _id: id }); }
+  async taskSet(id, patch) { await this.tasks.updateOne({ _id: id }, { $set: patch }); }
+  async tasksActive(cat, limit) { return this.tasks.find({ on: true, cat }).sort({ at: -1 }).limit(limit).toArray(); }
+  _tf(f) {
+    f = f || {};
+    const q = {};
+    if (f.cat) q.cat = f.cat;
+    if (f.by) q.by = f.by;
+    if (f.on !== undefined) q.on = f.on;
+    return q;
+  }
+  async tasksFind(filter, limit, skip) { return this.tasks.find(this._tf(filter)).sort({ at: -1 }).skip(skip || 0).limit(limit).toArray(); }
+  async tasksCount(filter) { return this.tasks.countDocuments(this._tf(filter)); }
+  async taskTake(id) {
+    const r = await this.tasks.findOneAndUpdate(
+      { _id: id, on: true, $expr: { $or: [{ $eq: [{ $ifNull: ['$max', 0] }, 0] }, { $lt: [{ $ifNull: ['$done', 0] }, '$max'] }] } },
+      { $inc: { done: 1 } },
+      { returnDocument: 'after' }
+    );
+    const d = r && r.value !== undefined ? r.value : r; // works with both driver result styles
+    if (d && d.max && d.done >= d.max) await this.tasks.updateOne({ _id: id }, { $set: { on: false, doneAt: new Date() } });
+    return d || null;
+  }
+  async taskGive(id) {
+    await this.tasks.updateOne({ _id: id, doneAt: { $exists: true } }, { $set: { on: true }, $unset: { doneAt: '' } });
+    await this.tasks.updateOne({ _id: id, done: { $gt: 0 } }, { $inc: { done: -1 } });
+  }
+  async ordInsert(o) { await this.orders.insertOne(o); }
+  async ordGet(id) { return this.orders.findOne({ _id: id }); }
+  async ordPending(uid, since) { return this.orders.findOne({ uid, status: 'pending', createdAt: { $gte: since } }, { sort: { createdAt: -1 } }); }
+  async ordHasTx(hash) { return !!(await this.orders.findOne({ txHash: hash }, { projection: { _id: 1 } })); }
+  async ordResolve(id, status, patch) {
+    const r = await this.orders.findOneAndUpdate({ _id: id, status: 'pending' }, { $set: Object.assign({}, patch || {}, { status }) }, { returnDocument: 'after' });
+    return (r && r.value !== undefined ? r.value : r) || null;
+  }
+
+  // Old players (saved before the auto-delete update) have no seenAt / gc yet. Called only from the admin "Fix" button.
+  async untracked() {
+    return this.col.countDocuments({ $or: [{ seenAt: { $exists: false } }, { gc: { $exists: false } }] });
+  }
+  async backfillTtl() {
+    const a = await this.col.updateMany({ seenAt: { $exists: false } }, [{ $set: { seenAt: { $toDate: { $ifNull: ['$seen', { $ifNull: ['$created', '$$NOW'] }] } } } }]);
+    const b = await this.col.updateMany({ gc: { $exists: false } }, [
+      {
+        $set: {
+          gc: {
+            $and: [
+              { $lt: [{ $add: [{ $ifNull: ['$pnd', 0] }, { $sum: { $ifNull: ['$fishes.rw', []] } }] }, game.MIN_WITHDRAW] },
+              { $lt: [{ $ifNull: ['$coins', 0] }, game.GC_MAX_GOLD] },
+              { $eq: [{ $ifNull: ['$depN', 0] }, 0] },
+              { $eq: [{ $ifNull: ['$depGold', 0] }, 0] },
+              { $eq: [{ $size: { $ifNull: ['$wd', []] } }, 0] },
+            ],
+          },
+        },
+      },
+    ]);
+    return { seenAt: a.modifiedCount, gc: b.modifiedCount };
   }
 
   // ---- settings (collection botSettings, one document _id:'cfg'), cached 15 seconds ----
@@ -272,6 +386,7 @@ async function mutate(store, id, fn, now) {
     game.migrate(doc, now);
     const ver = doc.ver || 0;
     const result = fn(doc); // may throw a GameError: nothing is saved then
+    doc.gc = game.disposable(doc); // used by the auto-delete (TTL) index
     doc.ver = ver + 1;
     if (await store.replace(id, ver, doc)) return { doc, result };
   }
@@ -290,6 +405,7 @@ async function loginPlayer(store, user, startParam, now) {
         d.name = user.name;
         d.username = user.username;
         d.seen = now;
+        d.seenAt = new Date(now); // real date: the TTL index needs a date, not a number
         return '';
       },
       now
@@ -298,9 +414,10 @@ async function loginPlayer(store, user, startParam, now) {
   }
   const refId = startParam && Number(startParam) !== id ? Number(startParam) : null;
   const doc = Object.assign(
-    { _id: id, ver: 1, name: user.name, username: user.username, banned: false, locked: false, created: now, seen: now, ref: refId },
+    { _id: id, ver: 1, name: user.name, username: user.username, banned: false, locked: false, created: now, seen: now, seenAt: new Date(now), ref: refId },
     game.newState(now)
   );
+  doc.gc = game.disposable(doc);
   const created = await store.insert(doc);
   if (!created) return loginPlayer(store, user, null, now); // opened twice at the same time
   if (refId) {

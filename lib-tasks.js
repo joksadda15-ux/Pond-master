@@ -1,0 +1,409 @@
+// FILE PATH: /lib-tasks.js  (put directly in the main page of repo: pondmaster-api (server repo), no folder)
+'use strict';
+// The TASKS page. Four categories:
+//   daily      come back every day             (made by the admin)
+//   exclusive  one-time tasks                  (made by the admin)
+//   partner    sponsor tasks (Tgrass) + tasks that PLAYERS paid for with TON ("Create Task")
+//   earn       PTC sites, videos, small jobs on other sites (made by the admin)
+// A task is a document in the `tasks` collection. Rewards are paid in GOLD.
+// Two kinds of proof (same idea as Gram Edge Farm):
+//   'link'  the player opens a link and must wait a few seconds (signed start token, the server checks the time)
+//   'api'   join a channel / group: Telegram itself proves it (the bot must be admin there)
+// Every function here is called from api-routes.js and gets  ctx = { store, cfg, uid, now, user }.
+
+const crypto = require('node:crypto');
+const game = require('./lib-game');
+const tg = require('./lib-tg');
+const deposit = require('./lib-deposit');
+const { mutate } = require('./lib-store');
+
+// ===== EDIT HERE =====
+const CATS = ['daily', 'exclusive', 'partner', 'earn'];
+const DEFAULT_WAIT = { daily: 8, exclusive: 8, partner: 8, earn: 15 }; // seconds the player must wait before "Claim"
+const USER_TASK_REWARD = 20; // gold every completion of a PLAYER-made task pays
+const PACKAGES = { // completions : price in nanoTON (1 TON = 1,000,000,000)   100 x 20 gold = 2,000 gold for 0.15 TON
+  100: { count: 100, nano: 150000000 },
+  200: { count: 200, nano: 300000000 },
+  500: { count: 500, nano: 750000000 },
+  1000: { count: 1000, nano: 1500000000 },
+};
+const MAX_OPEN_USER_TASKS = 5; // one player can have at most this many running tasks
+const TGRASS = { min: 30, max: 80, daily: 30, minWaitSec: 8, pendingTtlMin: 360, cooldownSec: 3, maxOffers: 10 }; // gold per success
+// =====================
+
+const MAX_TITLE = 60;
+const TOKEN_MAX_SEC = 900;
+const ORDER_SHOW_MIN = 15; // the payment screen counts down 15 minutes
+const ORDER_GRACE_MS = 7 * 24 * 3600 * 1000; // a late payment is still accepted for 7 days
+const MIN_ACCEPT_RATIO = 0.97;
+const LIST_MAX = 40;
+
+const ge = (code, msg) => new game.GameError(code, msg);
+const newId = () => 't' + crypto.randomBytes(4).toString('hex');
+
+const signTask = (cfg, uid, taskId, t) =>
+  crypto.createHmac('sha256', crypto.createHash('sha256').update('taskstart:' + cfg.botToken).digest()).update(`${uid}:${taskId}:${t}`).digest('hex');
+const safeEq = (a, b) => {
+  const x = Buffer.from(String(a)), y = Buffer.from(String(b));
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+};
+const isDaily = (t) => t.cat === 'daily' || t.rep === 'daily';
+const waitOf = (t) => (t.vt === 'api' ? 0 : Number(t.wait) > 0 ? Number(t.wait) : DEFAULT_WAIT[t.cat] || 8);
+
+// "@name", "t.me/name" or "https://t.me/name"  ->  "name"   (null if it is not a channel / group name)
+function channelName(v) {
+  let n = String(v || '').trim().replace(/^@/, '');
+  const m = n.match(/t\.me\/([a-zA-Z0-9_]+)/);
+  if (m) n = m[1];
+  return /^[a-zA-Z0-9_]{4,}$/.test(n) ? n : null;
+}
+const cleanUrl = (v) => {
+  const u = String(v || '').trim();
+  return /^https?:\/\/[^\s<>"']{4,300}$/i.test(u) ? u : null;
+};
+const cleanTitle = (v) => String(v || '').replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, MAX_TITLE);
+
+// what the app is allowed to see of a task
+function publicTask(t, user, now) {
+  return {
+    id: t._id,
+    title: t.title,
+    reward: t.reward,
+    link: t.link,
+    vt: t.vt,
+    wait: waitOf(t),
+    daily: isDaily(t),
+    done: game.taskIsDone(user, t._id, isDaily(t), now),
+    mine: !!t.by && t.by === user._id,
+  };
+}
+
+// ---------- the list ----------
+async function list(ctx, body) {
+  const cat = String(body.cat || '');
+  if (!CATS.includes(cat)) throw ge('bad_request', 'Unknown category');
+  const rows = await ctx.store.tasksActive(cat, 60);
+  const all = rows.map((t) => publicTask(t, ctx.user, ctx.now));
+  const out = all.filter((x) => !x.done).concat(all.filter((x) => x.done)).slice(0, LIST_MAX);
+  return { tasks: out };
+}
+
+// ---------- step 1: open the task (link tasks get a signed start token) ----------
+async function start(ctx, body) {
+  const t = await activeTask(ctx, body.id);
+  if (game.taskIsDone(ctx.user, t._id, isDaily(t), ctx.now)) throw ge('already', isDaily(t) ? 'Done for today. Come back tomorrow!' : 'Task already done');
+  if (t.vt === 'api') return { api: true };
+  const at = ctx.now;
+  return { t: at, sig: signTask(ctx.cfg, ctx.uid, t._id, at), wait: waitOf(t) };
+}
+
+async function activeTask(ctx, id) {
+  if (typeof id !== 'string' || !/^t[a-z0-9]{6,12}$/.test(id)) throw ge('bad_request', 'Unknown task');
+  const t = await ctx.store.taskGet(id);
+  if (!t || !t.on) throw ge('gone', 'Task is not available any more');
+  return t;
+}
+
+// ---------- step 2: prove it and get paid ----------
+async function finish(ctx, body) {
+  const t = await activeTask(ctx, body.id);
+  const daily = isDaily(t);
+  if (ctx.user.banned) throw ge('banned', 'Account blocked');
+  if (ctx.user.locked) throw ge('locked', 'Your account is under review. Contact support.');
+  if (game.taskIsDone(ctx.user, t._id, daily, ctx.now)) throw ge('already', daily ? 'Done for today. Come back tomorrow!' : 'Task already done');
+
+  if (t.vt === 'api') {
+    if (!t.ch) throw ge('server_error', 'Task is not set up correctly');
+    if (!(await tg.isMember(ctx.uid, t.ch))) throw ge('not_member', 'Join first, then tap Check');
+  } else {
+    const at = Number(body.t);
+    if (!Number.isFinite(at) || typeof body.sig !== 'string' || !safeEq(signTask(ctx.cfg, ctx.uid, t._id, at), body.sig)) throw ge('bad_token', 'Open the task again');
+    const secs = (ctx.now - at) / 1000;
+    if (!(secs >= 0) || secs > TOKEN_MAX_SEC) throw ge('bad_token', 'Open the task again');
+    if (secs < waitOf(t) - 1) throw ge('too_fast', 'Please wait a little longer');
+  }
+
+  const taken = await ctx.store.taskTake(t._id); // one slot (user-made tasks have a limit)
+  if (!taken) throw ge('full', 'Task is full or no longer available');
+  try {
+    const r = await mutate(
+      ctx.store,
+      ctx.uid,
+      (d) => {
+        if (d.banned) throw ge('banned', 'Account blocked');
+        if (d.locked) throw ge('locked', 'Your account is under review. Contact support.');
+        if (game.taskIsDone(d, t._id, daily, ctx.now)) throw ge('already', 'Task already done');
+        game.taskMark(d, t._id, daily, ctx.now);
+        game.gain(d, t.reward, 'Task reward', ctx.now);
+        return '+' + t.reward + ' coins';
+      },
+      ctx.now
+    );
+    return { doc: r.doc, message: r.result, owner: taken.by || null, closed: !!(taken.max && taken.done >= taken.max) };
+  } catch (e) {
+    await ctx.store.taskGive(t._id).catch(() => {}); // give the slot back
+    throw e;
+  }
+}
+
+// ---------- Create Task (player pays TON) ----------
+function draftOf(b) {
+  const title = cleanTitle(b.title);
+  if (!title) return { error: 'missing_fields' };
+  if (b.vt === 'api') {
+    const n = channelName(b.channel);
+    if (!n) return { error: 'invalid_channel' };
+    return { draft: { title, vt: 'api', ch: '@' + n, link: 'https://t.me/' + n } };
+  }
+  if (b.vt === 'link') {
+    const url = cleanUrl(b.url);
+    if (!url) return { error: 'invalid_url' };
+    return { draft: { title, vt: 'link', ch: null, link: url } };
+  }
+  return { error: 'missing_fields' };
+}
+const ERR = {
+  missing_fields: 'Please fill in every field',
+  invalid_channel: 'Send a channel / group like @mychannel',
+  invalid_url: 'Send a full link that starts with https://',
+  invalid_package: 'Choose a package',
+  channel_not_found: 'Channel not found. Add the bot there as admin first.',
+  bot_not_admin: 'Add the bot as ADMIN of that channel / group first.',
+  server_error: 'Could not check the channel, try again in a minute',
+};
+const bad = (code) => ge(code, ERR[code] || code);
+
+async function verifyBot(ctx, body) {
+  const n = channelName(body.channel);
+  if (!n) throw bad('invalid_channel');
+  const c = await tg.botIsAdmin('@' + n);
+  if (!c.ok) throw bad(c.error);
+  return { channel: '@' + n, title: c.title || '' };
+}
+
+function orderView(cfg, o) {
+  const addr = cfg.depositAddress;
+  return {
+    id: o._id,
+    memo: o.memo,
+    nano: o.nano,
+    count: o.count,
+    title: o.draft.title,
+    address: addr,
+    left: Math.max(0, Math.round((o.createdAt + ORDER_SHOW_MIN * 60000 - Date.now()) / 1000)),
+    link: `ton://transfer/${addr}?amount=${o.nano}&text=${encodeURIComponent(o.memo)}`,
+  };
+}
+
+async function create(ctx, body) {
+  if (!ctx.cfg.depositAddress) throw ge('no_deposit', 'Creating tasks is not available yet');
+  if (ctx.user.locked) throw ge('locked', 'Your account is under review. Contact support.');
+  const pkg = PACKAGES[String(body.pkg)];
+  if (!pkg) throw bad('invalid_package');
+  const { draft, error } = draftOf(body);
+  if (error) throw bad(error);
+  if (draft.vt === 'api') {
+    const c = await tg.botIsAdmin(draft.ch);
+    if (!c.ok) throw bad(c.error);
+  }
+  const open = await ctx.store.tasksCount({ by: ctx.uid, on: true });
+  if (open >= MAX_OPEN_USER_TASKS) throw ge('limit', 'You already have ' + MAX_OPEN_USER_TASKS + ' running tasks');
+  const since = ctx.now - ORDER_GRACE_MS;
+  const ex = await ctx.store.ordPending(ctx.uid, since);
+  // An unpaid order already exists: show it again (the player may have paid it already). Cancel it first to start a new one.
+  if (ex) return { order: orderView(ctx.cfg, ex), existing: true };
+  const id = crypto.randomBytes(4).toString('hex');
+  const o = { _id: id, uid: ctx.uid, memo: 'tk' + id, draft, count: pkg.count, nano: pkg.nano, status: 'pending', createdAt: ctx.now };
+  await ctx.store.ordInsert(o);
+  return { order: orderView(ctx.cfg, o) };
+}
+
+// Cancel only after a last look at the blockchain: if the money is already there, the task is made instead.
+async function cancel(ctx, fetchIncoming) {
+  const ex = await ctx.store.ordPending(ctx.uid, ctx.now - ORDER_GRACE_MS);
+  if (!ex) return {};
+  const r = await check(ctx, fetchIncoming); // throws chain_busy: then nothing is cancelled
+  if (r.paid) return r;
+  await ctx.store.ordResolve(ex._id, 'cancelled', { ttlAt: new Date(ctx.now) });
+  return { cancelled: true };
+}
+
+// the player taps "I paid": the server reads the blockchain itself (the app's request is NOT trusted)
+async function check(ctx, fetchIncoming) {
+  const o = await ctx.store.ordPending(ctx.uid, ctx.now - ORDER_GRACE_MS);
+  if (!o) throw ge('no_order', 'No unpaid order found');
+  let txs;
+  try {
+    txs = await (fetchIncoming || deposit.fetchIncoming)(ctx.cfg);
+  } catch (e) {
+    throw ge('chain_busy', 'Could not read payments right now, try again in a minute');
+  }
+  let hit = null;
+  for (const x of txs) {
+    if (x.comment !== o.memo || x.nano < o.nano * MIN_ACCEPT_RATIO) continue;
+    if (await ctx.store.ordHasTx(x.hash)) continue;
+    hit = x;
+    break;
+  }
+  if (!hit) return { paid: false, order: orderView(ctx.cfg, o) };
+  const done = await ctx.store.ordResolve(o._id, 'paid', { txHash: hit.hash, paidNano: hit.nano, paidAt: ctx.now, ttlAt: new Date(ctx.now) });
+  if (!done) return { paid: false, order: orderView(ctx.cfg, o) }; // someone else just did it
+  const task = {
+    _id: newId(),
+    cat: 'partner',
+    title: o.draft.title,
+    reward: USER_TASK_REWARD,
+    link: o.draft.link,
+    vt: o.draft.vt,
+    ch: o.draft.ch,
+    wait: DEFAULT_WAIT.partner,
+    rep: 'once',
+    max: o.count,
+    done: 0,
+    on: true,
+    by: ctx.uid,
+    usr: true,
+    at: ctx.now,
+  };
+  await ctx.store.taskInsert(task);
+  return { paid: true, task: { id: task._id, title: task.title, max: task.max }, ton: hit.nano / 1e9 };
+}
+
+async function mine(ctx) {
+  const rows = await ctx.store.tasksFind({ by: ctx.uid }, 20, 0);
+  const o = await ctx.store.ordPending(ctx.uid, ctx.now - ORDER_GRACE_MS);
+  return {
+    mine: rows.map((t) => ({ id: t._id, title: t.title, done: t.done || 0, max: t.max || 0, on: !!t.on, vt: t.vt })),
+    order: o ? orderView(ctx.cfg, o) : null,
+    packages: Object.values(PACKAGES).map((p) => ({ count: p.count, ton: p.nano / 1e9 })),
+    reward: USER_TASK_REWARD,
+  };
+}
+
+// ---------- Partner tasks from Tgrass (sponsor channels / bots) ----------
+async function callTgrass(cfg, user, fetchFn) {
+  const ctl = new AbortController();
+  const to = setTimeout(() => ctl.abort(), 15000);
+  try {
+    const r = await (fetchFn || fetch)('https://tgrass.space/offers', {
+      method: 'POST',
+      signal: ctl.signal,
+      headers: { accept: 'application/json', 'Content-Type': 'application/json', Auth: cfg.tgrassKey },
+      body: JSON.stringify({ tg_user_id: Number(user.id), tg_login: user.username || null, lang: user.lang || 'ru', is_premium: !!user.premium }),
+    });
+    let json = null;
+    try { json = await r.json(); } catch (e) { /* not json */ }
+    return { status: r.status, json };
+  } catch (e) {
+    return { status: 0, json: null };
+  } finally {
+    clearTimeout(to);
+  }
+}
+function cleanOffers(list) {
+  const out = [];
+  for (const o of Array.isArray(list) ? list : []) {
+    if (!o || typeof o.link !== 'string' || !/^https?:\/\//i.test(o.link)) continue;
+    out.push({ link: o.link.slice(0, 300), type: o.type === 'channel' ? 'channel' : 'link', title: String(o.name || o.title || '').slice(0, 60) });
+    if (out.length >= TGRASS.maxOffers) break;
+  }
+  return out;
+}
+const isRu = (lang) => String(lang || '').toLowerCase().split('-')[0] === 'ru';
+
+// body.action: 'offers' (show the sponsor tasks) | 'check' (verify + pay)
+async function tgrass(ctx, body, fetchFn) {
+  if (!ctx.cfg.tgrassKey) return { status: 'off' };
+  const today = game.dayOf(ctx.now);
+  const meta = (d) => ({ min: TGRASS.min, max: TGRASS.max, limit: TGRASS.daily, used: d.tgr && d.tgr.day === today ? d.tgr.n || 0 : 0, ru: isRu(ctx.lang), lang: ctx.lang || '' });
+  const u = ctx.user;
+  if (u.banned) throw ge('banned', 'Account blocked');
+  if (u.locked) throw ge('locked', 'Your account is under review. Contact support.');
+  const tgUser = { id: ctx.uid, username: u.username, lang: ctx.lang, premium: ctx.premium };
+
+  if (body.action === 'offers') {
+    if (meta(u).used >= TGRASS.daily) return { status: 'limit', ...meta(u) };
+    const r = await callTgrass(ctx.cfg, tgUser, fetchFn);
+    if (r.status !== 200 || !r.json) return { status: 'unavailable', ...meta(u) };
+    const offers = r.json.status === 'not_ok' ? cleanOffers(r.json.offers) : [];
+    if (!offers.length) return { status: 'none', ...meta(u) };
+    const { doc } = await mutate(ctx.store, ctx.uid, (d) => {
+      d.tgr = d.tgr && typeof d.tgr === 'object' ? d.tgr : {};
+      // remember that this player really was shown tasks (an old record is replaced)
+      if (!d.tgr.shown || d.tgr.shown < ctx.now - TGRASS.pendingTtlMin * 60000) d.tgr.shown = ctx.now;
+      return '';
+    }, ctx.now);
+    return { status: 'offers', offers, ...meta(doc) };
+  }
+
+  if (body.action === 'check') {
+    // 1 check every few seconds (stamped first)
+    let fast = false;
+    const st = await mutate(ctx.store, ctx.uid, (d) => {
+      d.tgr = d.tgr && typeof d.tgr === 'object' ? d.tgr : {};
+      if (d.tgr.chk && ctx.now - d.tgr.chk < TGRASS.cooldownSec * 1000) { fast = true; return ''; }
+      d.tgr.chk = ctx.now;
+      return '';
+    }, ctx.now);
+    if (fast) return { status: 'too_fast', ...meta(st.doc) };
+    if (meta(st.doc).used >= TGRASS.daily) return { status: 'limit', ...meta(st.doc) };
+    const r = await callTgrass(ctx.cfg, tgUser, fetchFn);
+    if (r.status !== 200 || !r.json) return { status: 'unavailable', ...meta(st.doc) };
+    if (r.json.status === 'not_ok') return { status: 'not_completed', offers: cleanOffers(r.json.offers), ...meta(st.doc) };
+    if (r.json.status !== 'ok') return { status: 'unavailable', ...meta(st.doc) };
+    // Tgrass says "ok": pay only if this player was shown tasks first, long enough ago. One reward per "shown" record.
+    let why = '';
+    let reward = 0;
+    const res = await mutate(ctx.store, ctx.uid, (d) => {
+      const g = d.tgr || {};
+      if (!g.shown) { why = 'no_tasks_shown'; return ''; }
+      if (g.shown > ctx.now - TGRASS.minWaitSec * 1000) { why = 'too_early'; return ''; }
+      if (g.shown < ctx.now - TGRASS.pendingTtlMin * 60000) { why = 'no_tasks_shown'; return ''; }
+      if (g.day !== today) { g.day = today; g.n = 0; }
+      if (g.n >= TGRASS.daily) { why = 'limit'; return ''; }
+      reward = crypto.randomInt(TGRASS.min, TGRASS.max + 1);
+      g.n += 1;
+      g.shown = 0;
+      game.gain(d, reward, 'Task reward', ctx.now);
+      return '+' + reward + ' coins';
+    }, ctx.now);
+    if (why) return { status: why, ...meta(res.doc) };
+    return { status: 'paid', reward, message: res.result, doc: res.doc, ...meta(res.doc) };
+  }
+  throw ge('bad_request', 'Unknown action');
+}
+
+// ---------- admin: make / parse a task ----------
+// The admin sends ONE message, one value per line:
+//   1 title   2 link (https://...) or @channel   3 reward (gold)   4 max completions (0 = no limit)
+//   5 wait seconds (optional)    6 "daily" or "once" (optional)
+function parseNewTask(cat, text) {
+  if (!CATS.includes(cat)) return { error: 'Unknown category' };
+  const L = String(text || '').split('\n').map((x) => x.trim()).filter(Boolean);
+  if (L.length < 3) return { error: 'Send at least 3 lines: title, link (or @channel), reward.' };
+  const title = cleanTitle(L[0]);
+  if (!title) return { error: 'The title is empty.' };
+  const reward = Number(L[2].replace(/[, ]/g, ''));
+  if (!Number.isInteger(reward) || reward < 1 || reward > 100000) return { error: 'Reward must be a whole number from 1 to 100000 gold.' };
+  const max = L[3] === undefined ? 0 : Number(L[3].replace(/[, ]/g, ''));
+  if (!Number.isInteger(max) || max < 0 || max > 1e7) return { error: 'Max completions must be a whole number (0 = no limit).' };
+  const wait = L[4] === undefined ? DEFAULT_WAIT[cat] : Number(L[4]);
+  if (!Number.isInteger(wait) || wait < 3 || wait > 300) return { error: 'Wait seconds must be 3 to 300.' };
+  const rep = cat === 'daily' ? 'daily' : String(L[5] || 'once').toLowerCase() === 'daily' ? 'daily' : 'once';
+  let vt = 'link', ch = null, link = null;
+  if (L[1].startsWith('@') || /t\.me\/[A-Za-z0-9_]+\/?$/i.test(L[1])) {
+    const n = channelName(L[1]);
+    if (!n) return { error: 'That channel name does not look right.' };
+    vt = 'api'; ch = '@' + n; link = 'https://t.me/' + n;
+  } else {
+    link = cleanUrl(L[1]);
+    if (!link) return { error: 'The link must start with https://' };
+  }
+  return { task: { _id: newId(), cat, title, reward, link, vt, ch, wait, rep, max, done: 0, on: true, by: null, usr: false, at: Date.now() } };
+}
+
+module.exports = {
+  CATS, PACKAGES, USER_TASK_REWARD, TGRASS, MAX_OPEN_USER_TASKS,
+  list, start, finish, verifyBot, create, cancel, check, mine, tgrass,
+  parseNewTask, signTask, channelName, publicTask,
+};
