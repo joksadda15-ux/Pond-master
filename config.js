@@ -36,6 +36,8 @@ function load(env = process.env) {
     adminIds: list(env.ADMIN_ID, ''),
     // Secret word Telegram sends with every webhook call (set it with set-webhook.js). Letters, digits, _ and - only.
     webhookSecret: env.WEBHOOK_SECRET || '',
+    // Partner tasks (Tgrass). Leave empty to hide the sponsor card. Key comes from tgrass.space
+    tgrassKey: env.TGRASS_API_KEY || '',
     gameUrl: env.GAME_URL || 'https://pondmaster.click',
     proofChannel: env.PROOF_CHANNEL || '', // optional: paid withdrawals are posted here (bot must be admin), e.g. @pond_proofs
   };
