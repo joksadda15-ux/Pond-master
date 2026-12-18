@@ -67,7 +67,7 @@ function verifyInitData(raw, botToken, maxAgeSec, nowMs) {
 
   return {
     ok: true,
-    user: { id: u.id, name: cleanName(u.first_name) || 'Player', username },
+    user: { id: u.id, name: cleanName(u.first_name) || 'Player', username, lang: typeof u.language_code === 'string' ? u.language_code.slice(0, 8) : '', premium: u.is_premium === true },
     startParam,
     authDate,
   };
