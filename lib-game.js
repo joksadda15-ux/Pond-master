@@ -61,6 +61,28 @@ const TASKS = {
   inv3: { reward: 200, check: (s) => s.friends >= 3 },
 };
 
+// ---- Daily & bonus rewards the ADMIN can change from the bot (Admin > 🎁 Daily & Bonus) ----
+// The admin's values are saved in the database (botSettings.bonus). The tables above (DAILY, TASKS) are only the DEFAULTS.
+// api-routes.js reads the saved values and hands them to daily() / task() as p.bonus (never taken from the player's request).
+const BONUS_MAX = 100000; // biggest reward the admin can set (gold)
+const okReward = (v) => Number.isInteger(v) && v >= 1 && v <= BONUS_MAX;
+
+// the 7 daily-login rewards (admin value if it is valid, otherwise the default)
+function dailyTable(b) {
+  const a = b && Array.isArray(b.daily) ? b.daily : null;
+  return a && a.length === DAILY.length && a.every(okReward) ? a.slice() : DAILY.slice();
+}
+// one built-in daily task: { reward, on, link }
+function taskCfg(id, b) {
+  const base = TASKS[id];
+  const o = b && b.tasks && typeof b.tasks === 'object' && has(b.tasks, id) && b.tasks[id] && typeof b.tasks[id] === 'object' ? b.tasks[id] : {};
+  return {
+    reward: okReward(o.reward) ? o.reward : base.reward,
+    on: o.on !== false,
+    link: id === 'news' && typeof o.link === 'string' && /^https?:\/\/[^\s<>"']{4,300}$/i.test(o.link) ? o.link : '',
+  };
+}
+
 const PROMOS = { REEF200: 200 };
 
 // coins: gold for every new friend. pct: % of the gold a friend buys (TON deposit) that the inviter gets.
@@ -362,7 +384,7 @@ function daily(s, p, now) {
   const yesterday = dayOf(now - 86400000);
   s.streak = s.lastDay === yesterday ? (s.streak % 7) + 1 : 1;
   s.lastDay = today;
-  const r = DAILY[s.streak - 1];
+  const r = dailyTable(p.bonus)[s.streak - 1];
   gain(s, r, 'Daily login', now);
   return '+' + r + ' coins';
 }
@@ -370,17 +392,19 @@ function daily(s, p, now) {
 function task(s, p, now) {
   if (!isId(p.id) || !has(TASKS, p.id)) throw new GameError('bad_request', 'Unknown task');
   const t = TASKS[p.id];
+  const c = taskCfg(p.id, p.bonus); // reward + on/off set by the admin
+  if (!c.on) throw new GameError('gone', 'Task is not available any more');
   if (s.done[p.id]) throw new GameError('already', 'Task already done');
   if (t.check && t.check(s)) {
     s.done[p.id] = 1;
-    gain(s, t.reward, 'Task reward', now);
-    return '+' + t.reward + ' coins';
+    gain(s, c.reward, 'Task reward', now);
+    return '+' + c.reward + ' coins';
   }
   if (p.id === 'news') {
     // NOTE: honor system for now. Later we can verify channel membership with the bot.
     s.done.news = 1;
-    gain(s, t.reward, 'Task reward', now);
-    return '+' + t.reward + ' coins';
+    gain(s, c.reward, 'Task reward', now);
+    return '+' + c.reward + ' coins';
   }
   throw new GameError('not_ready', 'Task is not finished yet');
 }
@@ -578,8 +602,12 @@ function publicConfig(extra) {
     happyMs: HAPPY_MS,
     catalog: Object.entries(FISH).map(([id, f]) => ({ id, n: f.n, p: f.p })),
     feeds: Object.entries(FEED).map(([id, f]) => ({ id, n: f.n, p: f.p, min: f.min, max: f.max, buyMax: f.buyMax, ads: f.ads, adMax: f.adMax })),
-    daily: DAILY,
-    tasks: Object.entries(TASKS).map(([id, t]) => ({ id, reward: t.reward })),
+    daily: dailyTable(extra.bonus),
+    // only the tasks the admin has not switched off; news also carries the channel link
+    tasks: Object.keys(TASKS)
+      .map((id) => ({ id, ...taskCfg(id, extra.bonus) }))
+      .filter((x) => x.on)
+      .map((x) => (x.link ? { id: x.id, reward: x.reward, link: x.link } : { id: x.id, reward: x.reward })),
     referral: REFERRAL,
   };
 }
@@ -587,6 +615,11 @@ function publicConfig(extra) {
 module.exports = {
   GameError,
   ACTIONS,
+  DAILY,
+  TASKS,
+  BONUS_MAX,
+  dailyTable,
+  taskCfg,
   FISH,
   FEED,
   MAX_POND,

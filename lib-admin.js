@@ -3,6 +3,7 @@
 // 👑 Pond Master ADMIN PANEL - lives inside your Telegram bot (inline buttons), only for ADMIN_ID.
 //   📊 Dashboard   💸 Withdrawals (approve / auto-pay / reject / scam)   👤 User lookup (lock / ban / give gold)
 //   🔒 Locked users   💰 Deposits (gold)   ⚙️ Settings   💳 Payout wallet   🗄 Database health
+//   🎁 Daily & Bonus (daily-login rewards + the 5 built-in daily tasks: reward / ON-OFF / news link)   📋 Tasks (custom tasks)
 // Telegram sends every button tap / message to POST /api/bot (see api-routes.js) and it ends up in handleUpdate().
 
 const game = require('./lib-game');
@@ -38,7 +39,7 @@ const MENU = {
     [{ text: '💰 Gold Deposits', callback_data: 'a_dep:0' }, { text: '🚫 Banned Users', callback_data: 'a_lk:banned:0' }],
     [{ text: '⚙️ Settings', callback_data: 'a_cfg' }, { text: '💳 Payout Wallet', callback_data: 'a_payout' }],
     [{ text: '📋 Tasks', callback_data: 'a_tk' }, { text: '📢 Broadcast', callback_data: 'a_bc' }],
-    [{ text: '🗄 Database Health', callback_data: 'a_dbh' }],
+    [{ text: '🎁 Daily & Bonus', callback_data: 'a_bn' }, { text: '🗄 Database Health', callback_data: 'a_dbh' }],
   ],
 };
 const BACK = { inline_keyboard: [[{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]] };
@@ -81,7 +82,7 @@ async function tasksList(store, cat, page) {
   for (const t of list) {
     const lim = t.max ? `${t.done || 0}/${t.max}` : `${t.done || 0}`;
     text += `\n${t.on ? '🟢' : '⚪'} <b>${esc(t.title)}</b>${t.by ? ' 👤' + t.by : ''}\n   ${t.vt === 'api' ? esc(t.ch) : esc(t.link).slice(0, 50)} · ${n0(t.reward)} gold · done ${lim}${t.rep === 'daily' && t.cat !== 'daily' ? ' · daily' : ''}\n`;
-    kb.push([{ text: (t.on ? '⏸ Pause ' : '▶️ Start ') + t.title.slice(0, 18), callback_data: 'tkt_' + t._id }, { text: '🗑 Delete', callback_data: 'tkx_' + t._id }]);
+    kb.push([{ text: (t.on ? '⏸ ' : '▶️ ') + t.title.slice(0, 14), callback_data: 'tkt_' + t._id }, { text: '✏️ Reward', callback_data: 'tkr_' + t._id }, { text: '🗑', callback_data: 'tkx_' + t._id }]);
   }
   const nav = [];
   if (page > 0) nav.push({ text: '⬅️ Prev', callback_data: `a_tkl:${cat}:${page - 1}` });
@@ -90,6 +91,57 @@ async function tasksList(store, cat, page) {
   kb.push([{ text: '➕ Add task', callback_data: 'tkn_' + cat }], [{ text: '◀️ Tasks', callback_data: 'a_tk' }]);
   return { text, kb: { inline_keyboard: kb } };
 }
+
+// ---------- Daily & Bonus (admin changes the daily-login rewards and the built-in daily tasks) ----------
+// Saved in the database (botSettings.bonus). Players see the change within ~15 seconds. Defaults live in lib-game.js.
+const BN_TASKS = {
+  news: ['📣', 'Check in on news channel'],
+  feed: ['🐟', 'Feed your fish 3 times'],
+  three: ['🌊', 'Keep 3 fish in the pond'],
+  inv1: ['🎁', 'Invite 1 friend'],
+  inv3: ['👥', 'Invite 3 friends'],
+};
+const isBnTask = (id) => Object.prototype.hasOwnProperty.call(BN_TASKS, id);
+const okGold = (v) => Number.isInteger(v) && v >= 1 && v <= game.BONUS_MAX;
+
+// read the saved bonus settings, let the caller change them, save them
+async function bnSave(store, change) {
+  const c = await store.getCfg();
+  const b = c.bonus && typeof c.bonus === 'object' ? JSON.parse(JSON.stringify(c.bonus)) : {};
+  if (!b.tasks || typeof b.tasks !== 'object') b.tasks = {};
+  change(b);
+  await store.setCfg({ bonus: b });
+  return b;
+}
+async function bonusMenu(store, cfg) {
+  const S = await settings(store, cfg);
+  const days = game.dailyTable(S.bonus);
+  let text = '🎁 <b>Daily &amp; Bonus</b>\n\n📅 <b>Daily login</b> (7-day streak, gold)\n' + days.map((g, i) => `Day ${i + 1}: <b>${n0(g)}</b>`).join(' · ') + '\n\n📋 <b>Daily tasks</b> (shown on the Daily tab)\n';
+  const kb = [[{ text: '✏️ Change daily login rewards', callback_data: 'bn_lg' }]];
+  for (const id of Object.keys(game.TASKS)) {
+    const c = game.taskCfg(id, S.bonus);
+    text += `\n${c.on ? '🟢' : '⚪'} ${BN_TASKS[id][0]} ${BN_TASKS[id][1]} · <b>${n0(c.reward)}</b> gold${id === 'news' ? '\n      🔗 ' + esc(c.link || 'default link (site-config.js)') : ''}`;
+    kb.push([{ text: `${BN_TASKS[id][0]} ${BN_TASKS[id][1]} · ${n0(c.reward)}${c.on ? '' : ' (OFF)'}`, callback_data: 'bn_t_' + id }]);
+  }
+  text += '\n\n<i>Tap a task to change its reward, switch it ON/OFF or (news) change its link.</i>';
+  kb.push([{ text: '➕ Add daily task', callback_data: 'tkn_daily' }, { text: '📅 Custom daily tasks', callback_data: 'a_tkl:daily:0' }]);
+  kb.push([{ text: '♻️ Reset all to default', callback_data: 'bn_rs' }]);
+  kb.push([{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]);
+  return { text, kb: { inline_keyboard: kb } };
+}
+async function bonusTask(store, cfg, id) {
+  const S = await settings(store, cfg);
+  const c = game.taskCfg(id, S.bonus);
+  const text = `${BN_TASKS[id][0]} <b>${BN_TASKS[id][1]}</b>\n\nStatus: <b>${c.on ? 'ON ✅' : 'OFF ⛔ (hidden from players)'}</b>\nReward: <b>${n0(c.reward)}</b> gold (default ${n0(game.TASKS[id].reward)})` + (id === 'news' ? `\nLink: ${esc(c.link || 'default link (site-config.js)')}` : '');
+  const kb = [
+    [{ text: '✏️ Change reward', callback_data: 'bn_r_' + id }],
+    [{ text: c.on ? '⛔ Turn OFF' : '✅ Turn ON', callback_data: 'bn_o_' + id }],
+    ...(id === 'news' ? [[{ text: '🔗 Change channel link', callback_data: 'bn_l_news' }]] : []),
+    [{ text: '◀️ Daily & Bonus', callback_data: 'a_bn' }],
+  ];
+  return { text, kb: { inline_keyboard: kb } };
+}
+const BN_BACK = (id) => cancelKb(id ? 'bn_t_' + id : 'a_bn');
 
 // ---------- cards ----------
 async function wdCard(store, row, now) {
@@ -438,6 +490,47 @@ async function handleUpdate(update, ctx) {
       return ed(l.text, l.kb);
     }
 
+    // --- daily & bonus ---
+    if (data === 'a_bn') { state.delete(from); const m = await bonusMenu(store, cfg); return ed(m.text, m.kb); }
+    if (data.startsWith('bn_t_')) {
+      const id = data.slice(5);
+      if (!isBnTask(id)) return;
+      state.delete(from);
+      const m = await bonusTask(store, cfg, id);
+      return ed(m.text, m.kb);
+    }
+    if (data === 'bn_lg') {
+      const S = await settings(store, cfg);
+      state.set(from, { step: 'bn_login' });
+      return ed(`📅 <b>Daily login rewards</b>\n\nNow: <code>${game.dailyTable(S.bonus).join(' ')}</code>\n\nSend <b>7 numbers</b> (Day 1 to Day 7, gold), separated by spaces:\n<code>30 40 50 60 70 80 100</code>`, cancelKb('a_bn'));
+    }
+    if (data.startsWith('bn_r_')) {
+      const id = data.slice(5);
+      if (!isBnTask(id)) return;
+      state.set(from, { step: 'bn_rew', id });
+      return ed(`✏️ <b>${BN_TASKS[id][1]}</b>\n\nSend the new reward in gold (1 to ${n0(game.BONUS_MAX)}):`, BN_BACK(id));
+    }
+    if (data.startsWith('bn_o_')) {
+      const id = data.slice(5);
+      if (!isBnTask(id)) return;
+      const on = game.taskCfg(id, (await settings(store, cfg)).bonus).on;
+      await bnSave(store, (b) => { b.tasks[id] = { ...(b.tasks[id] || {}), on: !on }; });
+      const m = await bonusTask(store, cfg, id);
+      return ed(m.text, m.kb);
+    }
+    if (data === 'bn_l_news') {
+      state.set(from, { step: 'bn_link' });
+      return ed('🔗 <b>News channel link</b>\n\nSend the channel link the \"Go\" button opens:\n<code>@mychannel</code> or <code>https://t.me/mychannel</code>\n\nSend <code>default</code> to use the link from site-config.js.', BN_BACK('news'));
+    }
+    if (data === 'bn_rs') return ed('♻️ <b>Reset all daily-login and daily-task rewards to the defaults?</b>\n\nThe ON/OFF switches and the news link are reset too. Custom tasks are not touched.', { inline_keyboard: [[{ text: '✅ Yes, reset', callback_data: 'bn_rsgo' }], [{ text: '◀️ Cancel', callback_data: 'a_bn' }]] });
+    if (data === 'bn_rsgo') { await store.setCfg({ bonus: {} }); const m = await bonusMenu(store, cfg); return ed('✅ Reset to defaults.\n\n' + m.text, m.kb); }
+    if (data.startsWith('tkr_')) { // change the reward of a custom task
+      const t = await store.taskGet(data.slice(4));
+      if (!t) return ed('Task not found.', { inline_keyboard: [[{ text: '◀️ Tasks', callback_data: 'a_tk' }]] });
+      state.set(from, { step: 'tkrew', id: t._id, cat: t.cat });
+      return ed(`✏️ <b>${esc(t.title)}</b>\n\nNow: <b>${n0(t.reward)}</b> gold\nSend the new reward in gold (1 to 100,000):`, cancelKb('a_tkl:' + t.cat + ':0'));
+    }
+
     // --- database health ---
     if (data === 'a_dbh' || data === 'dbh_fix') {
       const kb = (r) => ({ inline_keyboard: [...(r && r.needFix ? [[{ text: '🔧 Fix indexes', callback_data: 'dbh_fix' }]] : []), [{ text: '🔄 Refresh', callback_data: 'a_dbh' }], [{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]] });
@@ -499,6 +592,42 @@ async function handleUpdate(update, ctx) {
     await store.taskInsert(r.task);
     const t = r.task;
     return tg.send(chatId, `✅ <b>Task added</b> to ${CAT_UI[t.cat][0]} ${CAT_UI[t.cat][1]}\n\n<b>${esc(t.title)}</b>\n${t.vt === 'api' ? esc(t.ch) + ' (join check)' : esc(t.link)}\n🪙 ${n0(t.reward)} gold · limit ${t.max || 'none'} · wait ${t.wait}s · ${t.rep}`, { reply_markup: { inline_keyboard: [[{ text: '📋 Tasks', callback_data: 'a_tk' }], [{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]] } });
+  }
+  if (s.step === 'bn_login') {
+    const v = text.split(/[\s,;]+/).filter(Boolean).map(Number);
+    if (v.length !== 7 || !v.every(okGold)) return tg.send(chatId, `❌ Send exactly <b>7</b> whole numbers from 1 to ${n0(game.BONUS_MAX)}, like:\n<code>30 40 50 60 70 80 100</code>\n\nTry again, or tap Cancel.`, { reply_markup: cancelKb('a_bn') });
+    state.delete(from);
+    await bnSave(store, (b) => { b.daily = v; });
+    const m = await bonusMenu(store, cfg);
+    return tg.send(chatId, '✅ Daily login rewards saved.\n\n' + m.text, { reply_markup: m.kb });
+  }
+  if (s.step === 'bn_rew') {
+    const v = Number(text.replace(/[, ]/g, ''));
+    if (!okGold(v)) return tg.send(chatId, `❌ Send a whole number from 1 to ${n0(game.BONUS_MAX)}, or tap Cancel.`, { reply_markup: BN_BACK(s.id) });
+    state.delete(from);
+    await bnSave(store, (b) => { b.tasks[s.id] = { ...(b.tasks[s.id] || {}), reward: v }; });
+    const m = await bonusTask(store, cfg, s.id);
+    return tg.send(chatId, '✅ Reward saved.\n\n' + m.text, { reply_markup: m.kb });
+  }
+  if (s.step === 'bn_link') {
+    let link = '';
+    if (text.toLowerCase() !== 'default') {
+      const n = text.startsWith('@') || /t\.me\/[A-Za-z0-9_]+\/?$/i.test(text) ? tasks.channelName(text) : null;
+      link = n ? 'https://t.me/' + n : /^https?:\/\/[^\s<>"']{4,300}$/i.test(text) ? text : '';
+      if (!link) return tg.send(chatId, '❌ Send @channel, a t.me link or a full https:// link, or tap Cancel.', { reply_markup: BN_BACK('news') });
+    }
+    state.delete(from);
+    await bnSave(store, (b) => { b.tasks.news = { ...(b.tasks.news || {}), link }; });
+    const m = await bonusTask(store, cfg, 'news');
+    return tg.send(chatId, '✅ Link saved.\n\n' + m.text, { reply_markup: m.kb });
+  }
+  if (s.step === 'tkrew') {
+    const v = Number(text.replace(/[, ]/g, ''));
+    if (!okGold(v)) return tg.send(chatId, `❌ Send a whole number from 1 to ${n0(game.BONUS_MAX)}, or tap Cancel.`, { reply_markup: cancelKb('a_tkl:' + s.cat + ':0') });
+    state.delete(from);
+    await store.taskSet(s.id, { reward: v });
+    const l = await tasksList(store, s.cat, 0);
+    return tg.send(chatId, '✅ Reward saved.\n\n' + l.text, { reply_markup: l.kb });
   }
   if (s.step === 'user') {
     const u = await store.findUser(text);
