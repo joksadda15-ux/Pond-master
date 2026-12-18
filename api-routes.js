@@ -12,6 +12,10 @@ const tg = require('./lib-tg');
 const admin = require('./lib-admin');
 const sec = require('./lib-security');
 const deposit = require('./lib-deposit');
+const tasks = require('./lib-tasks');
+
+// Tasks page endpoints (lib-tasks.js)
+const TASK_API = new Set(['tasks', 'taskstart', 'taskdone', 'tkverify', 'tkpkg', 'tkcancel', 'tkcheck', 'tkmine', 'tgrass']);
 
 class HttpError extends Error {
   constructor(status, code, message, extra) {
@@ -94,6 +98,9 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
   const depLimit = new sec.RateLimiter({ windowMs: 60000, max: 6 });
   const wdLimit = new sec.RateLimiter({ windowMs: 60000, max: 5 });
   const adLimit = new sec.RateLimiter({ windowMs: 60000, max: 30 });
+  const tkLimit = new sec.RateLimiter({ windowMs: 60000, max: 40 });
+  const tkPayLimit = new sec.RateLimiter({ windowMs: 60000, max: 8 });
+  const tgrLimit = new sec.RateLimiter({ windowMs: 60000, max: 20 });
   const penalty = new sec.Penalty({ strikes: 20, windowMs: 600000, banMs: 900000 });
 
   function tooMany(r) {
@@ -155,7 +162,8 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
     }
 
     const isAction = name && Object.prototype.hasOwnProperty.call(game.ACTIONS, name);
-    if (!name || (name !== 'login' && !isAction)) throw new HttpError(404, 'not_found', 'Not found');
+    const isTask = !!name && TASK_API.has(name);
+    if (!name || (name !== 'login' && !isAction && !isTask)) throw new HttpError(404, 'not_found', 'Not found');
     if (req.method !== 'POST') throw new HttpError(405, 'bad_method', 'Use POST', {});
 
     const body = await readJson(req);
@@ -196,6 +204,39 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
       if (!ar.allowed) throw tooMany(ar);
     }
 
+    // ---------- Tasks page ----------
+    if (isTask) {
+      const lim = (name === 'tgrass' ? tgrLimit : name === 'tkcheck' || name === 'tkcancel' || name === 'tkpkg' || name === 'tkverify' ? tkPayLimit : tkLimit).hit('u' + uid, now);
+      if (!lim.allowed) throw tooMany(lim);
+      const user = await store.get(uid);
+      if (!user) throw new game.GameError('no_player', 'Player not found');
+      if (user.banned) throw new game.GameError('banned', 'Account blocked');
+      game.migrate(user, now);
+      const ctx = { store, cfg, uid, now, user, lang: v.user.lang, premium: v.user.premium };
+      let out;
+      if (name === 'tasks') out = await tasks.list(ctx, body);
+      else if (name === 'taskstart') out = await tasks.start(ctx, body);
+      else if (name === 'taskdone') {
+        const r = await tasks.finish(ctx, body);
+        if (r.owner && r.closed) tg.send(r.owner, '✅ Your task is finished: every completion was used. Create a new one to get more users!').catch(() => {});
+        return send(res, 200, { ok: true, now, message: r.message, state: game.publicState(r.doc) });
+      } else if (name === 'tkverify') out = await tasks.verifyBot(ctx, body);
+      else if (name === 'tkpkg') out = await tasks.create(ctx, body);
+      else if (name === 'tkmine') out = await tasks.mine(ctx);
+      else if (name === 'tkcheck' || name === 'tkcancel') {
+        out = name === 'tkcheck' ? await tasks.check(ctx) : await tasks.cancel(ctx);
+        if (out.paid) tellAdmins(`🆕 <b>Player task bought</b>\n👤 ${tg.esc(user.name)} · <code>${uid}</code>\n📌 ${tg.esc(out.task.title)} · ${out.task.max} completions · 💎 ${out.ton} TON`);
+      } else if (name === 'tgrass') {
+        out = await tasks.tgrass(ctx, body);
+        if (out.doc) {
+          const doc = out.doc;
+          delete out.doc;
+          return send(res, 200, Object.assign({ ok: true, now, state: game.publicState(doc) }, out));
+        }
+      }
+      return send(res, 200, Object.assign({ ok: true, now }, out));
+    }
+
     if (name === 'login') {
       const doc = await loginPlayer(store, v.user, v.startParam, now);
       if (doc.banned) throw new HttpError(403, 'banned', 'Account blocked');
@@ -204,10 +245,18 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
         ok: true,
         now,
         me: { id: doc._id, name: doc.name, username: doc.username },
-        config: game.publicConfig({
+        config: Object.assign(game.publicConfig({
           deposit: cfg.depositAddress && S.depositOn ? { address: cfg.depositAddress, rate: S.goldPerTon } : null,
           adsOn: cfg.adsEnabled,
           withdrawOn: S.withdrawOn,
+        }), {
+          tk: {
+            create: !!cfg.depositAddress,
+            reward: tasks.USER_TASK_REWARD,
+            packs: Object.values(tasks.PACKAGES).map((p) => ({ count: p.count, ton: p.nano / 1e9 })),
+            tgrass: cfg.tgrassKey ? { min: tasks.TGRASS.min, max: tasks.TGRASS.max, limit: tasks.TGRASS.daily } : null,
+            maxOpen: tasks.MAX_OPEN_USER_TASKS,
+          },
         }),
         state: game.publicState(doc),
       });
@@ -233,6 +282,7 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
       params = { txs: txs.filter((t) => t.comment === memo), rate: S.goldPerTon };
     }
 
+    let boughtGold = 0; // gold added by this deposit check (for the inviter's commission)
     const { doc, result } = await mutate(
       store,
       uid,
@@ -240,10 +290,22 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
         if (d.banned) throw new game.GameError('banned', 'Account blocked');
         if (d.locked && game.LOCK_BLOCKED.includes(name)) throw new game.GameError('locked', 'Your account is under review. Contact support.');
         if (name === 'withdraw' && !S.withdrawOn) throw new game.GameError('paused', 'Withdrawals are paused for a short time.');
-        return game.ACTIONS[name](d, params, now);
+        d.seenAt = new Date(now);
+        const before = d.depGold || 0;
+        const msg = game.ACTIONS[name](d, params, now);
+        boughtGold = (d.depGold || 0) - before;
+        return msg;
       },
       now
     );
+    // pay the inviter. The player's deposit is already saved, so a problem here must not fail the request.
+    if (boughtGold > 0 && doc.ref) {
+      try {
+        await mutate(store, doc.ref, (d) => game.creditCommission(d, boughtGold, now), now);
+      } catch (e) {
+        console.error(JSON.stringify({ level: 'warn', msg: `commission failed: inviter ${doc.ref}, gold ${boughtGold}: ${String(e && e.message).slice(0, 120)}` }));
+      }
+    }
     // tell the admin about money moving (fire and forget)
     if (name === 'withdraw' && cfg.adminIds.length) {
       const w = doc.wd[0];
