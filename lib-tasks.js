@@ -61,6 +61,13 @@ const cleanUrl = (v) => {
   const u = String(v || '').trim();
   return /^https?:\/\/[^\s<>"']{4,300}$/i.test(u) ? u : null;
 };
+// ----- task logo (shown in the Tasks page). Two ways: an https link to a picture, or a small Telegram photo kept as data: text -----
+const LOGO_MAX = 60000; // characters of a data: logo (a 100x100 Telegram thumbnail is ~5-9 KB)
+const cleanLogo = (v) => {
+  const u = String(v || '').trim();
+  if (/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(u) && u.length <= LOGO_MAX) return u;
+  return /^https:\/\/[^\s<>"']{4,300}$/i.test(u) ? u : null;
+};
 const cleanTitle = (v) => String(v || '').replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, MAX_TITLE);
 
 // what the app is allowed to see of a task
@@ -70,6 +77,7 @@ function publicTask(t, user, now) {
     title: t.title,
     reward: t.reward,
     link: t.link,
+    logo: t.logo || null, // picture chosen by the admin (small data: image or https link)
     vt: t.vt,
     wait: waitOf(t),
     daily: isDaily(t),
@@ -84,7 +92,8 @@ async function list(ctx, body) {
   if (!CATS.includes(cat)) throw ge('bad_request', 'Unknown category');
   const rows = await ctx.store.tasksActive(cat, 60);
   const all = rows.map((t) => publicTask(t, ctx.user, ctx.now));
-  const out = all.filter((x) => !x.done).concat(all.filter((x) => x.done)).slice(0, LIST_MAX);
+  // A finished one-time task VANISHES from the player's list. A daily task stays (marked Done) until tomorrow.
+  const out = all.filter((x) => !x.done).concat(all.filter((x) => x.done && x.daily)).slice(0, LIST_MAX);
   return { tasks: out };
 }
 
@@ -405,5 +414,5 @@ function parseNewTask(cat, text) {
 module.exports = {
   CATS, PACKAGES, USER_TASK_REWARD, TGRASS, MAX_OPEN_USER_TASKS,
   list, start, finish, verifyBot, create, cancel, check, mine, tgrass,
-  parseNewTask, signTask, channelName, publicTask,
+  parseNewTask, signTask, channelName, publicTask, cleanLogo, LOGO_MAX,
 };
