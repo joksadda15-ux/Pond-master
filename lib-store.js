@@ -426,7 +426,7 @@ async function loginPlayer(store, user, startParam, now) {
   if (!created) return loginPlayer(store, user, null, now); // opened twice at the same time
   if (refId) {
     try {
-      await mutate(store, refId, (d) => game.creditReferral(d, now), now);
+      await mutate(store, refId, (d) => game.creditReferral(d, now, { id, name: user.name }), now);
     } catch (e) {
       /* inviter does not exist - nothing to pay */
     }
