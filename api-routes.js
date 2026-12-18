@@ -304,7 +304,7 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
     // pay the inviter. The player's deposit is already saved, so a problem here must not fail the request.
     if (boughtGold > 0 && doc.ref) {
       try {
-        await mutate(store, doc.ref, (d) => game.creditCommission(d, boughtGold, now), now);
+        await mutate(store, doc.ref, (d) => game.creditCommission(d, boughtGold, now, uid), now);
       } catch (e) {
         console.error(JSON.stringify({ level: 'warn', msg: `commission failed: inviter ${doc.ref}, gold ${boughtGold}: ${String(e && e.message).slice(0, 120)}` }));
       }
