@@ -249,6 +249,7 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
           deposit: cfg.depositAddress && S.depositOn ? { address: cfg.depositAddress, rate: S.goldPerTon } : null,
           adsOn: cfg.adsEnabled,
           withdrawOn: S.withdrawOn,
+          bonus: S.bonus,
         }), {
           tk: {
             create: !!cfg.depositAddress,
@@ -265,7 +266,9 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
     // Deposit check: the server itself reads the blockchain. The player's request body is NOT used.
     let params = body;
     let S = null;
-    if (name === 'checkdep' || name === 'withdraw') S = await settings(store, cfg);
+    if (name === 'checkdep' || name === 'withdraw' || name === 'daily' || name === 'task') S = await settings(store, cfg);
+    // the reward amounts come from the admin's settings in the database, never from the player's request
+    if (name === 'daily' || name === 'task') params = Object.assign({}, body, { bonus: S.bonus });
     if (name === 'checkdep') {
       if (!cfg.depositAddress) throw new HttpError(503, 'no_deposit', 'Deposit is not available yet');
       if (!S.depositOn) throw new HttpError(503, 'deposits_off', 'Deposits are paused for a short time');
