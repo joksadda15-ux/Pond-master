@@ -31,6 +31,19 @@ async function main() {
     console.log(JSON.stringify({ level: 'info', msg: 'API started', port: cfg.port }));
   });
 
+  // Keep Render awake: the free plan sleeps after 15 minutes without a visitor.
+  // Every 10 minutes the server asks its OWN public address /healthz (no data, no database), which counts as a visitor.
+  // Address: RENDER_EXTERNAL_URL (Render sets it by itself) or KEEP_AWAKE_URL (set it on Render if you want another one).
+  // Turn off with KEEP_AWAKE=0 (for example after moving to a VPS).
+  if (process.env.KEEP_AWAKE !== '0') {
+    const selfUrl = (process.env.KEEP_AWAKE_URL || process.env.RENDER_EXTERNAL_URL || 'https://api.pondmaster.click').replace(/\/+$/, '') + '/healthz';
+    const ping = () => {
+      fetch(selfUrl, { signal: AbortSignal.timeout(10000) }).catch(() => { /* next try in 10 minutes */ });
+    };
+    setInterval(ping, 10 * 60 * 1000).unref();
+    setTimeout(ping, 60 * 1000).unref();
+  }
+
   const stop = (sig) => {
     console.log(JSON.stringify({ level: 'info', msg: 'stopping', sig }));
     server.close(async () => {
