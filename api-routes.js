@@ -225,7 +225,7 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
       else if (name === 'tkmine') out = await tasks.mine(ctx);
       else if (name === 'tkcheck' || name === 'tkcancel') {
         out = name === 'tkcheck' ? await tasks.check(ctx) : await tasks.cancel(ctx);
-        if (out.paid) tellAdmins(`🆕 <b>Player task bought</b>\n👤 ${tg.esc(user.name)} · <code>${uid}</code>\n📌 ${tg.esc(out.task.title)} · ${out.task.max} completions · 💎 ${out.ton} TON`);
+        if (out.paid) tellAdmins(`🆕 <b>Player task bought</b>\n👤 ${tg.esc(user.name)} · <code>${uid}</code>\n📌 ${tg.esc(out.task.title)} · ${out.task.max} completions · 💎 ${out.ton} Gram`);
       } else if (name === 'tgrass') {
         out = await tasks.tgrass(ctx, body);
         if (out.doc) {
@@ -312,13 +312,13 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
     // tell the admin about money moving (fire and forget)
     if (name === 'withdraw' && cfg.adminIds.length) {
       const w = doc.wd[0];
-      tellAdmins(`💸 <b>New withdrawal request</b>\n👤 ${tg.esc(doc.name)}${doc.username ? ' (@' + tg.esc(doc.username) + ')' : ''} · <code>${uid}</code>\n🌊 ${w.amt.toLocaleString('en')} $POND → <b>${w.ton.toFixed(4)} TON</b>`, {
+      tellAdmins(`💸 <b>New withdrawal request</b>\n👤 ${tg.esc(doc.name)}${doc.username ? ' (@' + tg.esc(doc.username) + ')' : ''} · <code>${uid}</code>\n🌊 ${w.amt.toLocaleString('en')} $POND → <b>${w.ton.toFixed(4)} Gram</b>`, {
         reply_markup: { inline_keyboard: [[{ text: '💸 Open withdrawals', callback_data: 'a_wd:0' }]] },
       });
     }
     if (name === 'checkdep' && cfg.adminIds.length) {
       const d0 = doc.deps[0];
-      tellAdmins(`💰 <b>Gold deposit</b>\n👤 ${tg.esc(doc.name)} · <code>${uid}</code>\n💎 ${d0 ? d0.ton : '?'} TON → ${result}`);
+      tellAdmins(`💰 <b>Gold deposit</b>\n👤 ${tg.esc(doc.name)} · <code>${uid}</code>\n💎 ${d0 ? d0.ton : '?'} Gram → ${result}`);
     }
     return send(res, 200, { ok: true, now, message: result || '', state: game.publicState(doc) });
   }
