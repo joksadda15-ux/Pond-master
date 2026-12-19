@@ -1,6 +1,6 @@
 // FILE PATH: /lib-payout.js  (put directly in the main page of repo: pondmaster-api (server repo), no folder)
 'use strict';
-// AUTOMATIC TON payout for withdrawals. When the admin taps ✅ Approve, the TON goes from the payout wallet
+// AUTOMATIC Gram payout for withdrawals. When the admin taps ✅ Approve, the Gram goes from the payout wallet
 // (the one whose 24 recovery words are in Render) straight to the player's wallet.
 // It is OFF unless TON_PAYOUT_ENABLED=1. Without it the admin pays by hand and taps "I paid it".
 //
@@ -8,7 +8,7 @@
 //   TON_PAYOUT_MNEMONIC        24 recovery words separated by single spaces (keep it "Secret")
 //   TON_PAYOUT_ENABLED         "1" turns auto-payout on
 //   TON_PAYOUT_WALLET_VERSION  "v5r1" (default, current Tonkeeper) or "v4r2"  (must match the wallet!)
-//   TON_PAYOUT_MAX_TON         safety cap PER payout in TON, default 5
+//   TON_PAYOUT_MAX_TON         safety cap PER payout in Gram, default 5
 //   TON_PAYOUT_DAILY_MAX_TON   safety cap for ALL auto payouts in 24h, empty/0 = off (checked in lib-admin.js)
 //   TONCENTER_KEY              free key from @tonapibot (recommended, avoids "429 too busy")
 //
@@ -79,26 +79,26 @@ async function walletInfo() {
   return { version, address: contract.address.toString({ bounceable: false, urlSafe: true }), ton: Number(bal) / 1e9 };
 }
 
-// Sends `amountTon` TON to `toAddress`. Resolves { confirmed, seqno, txHash }.
+// Sends `amountTon` Gram to `toAddress`. Resolves { confirmed, seqno, txHash }.
 // confirmed=false: the network accepted the message but we did not see it yet (treat as "unknown").
 async function sendTon({ toAddress, amountTon, comment }) {
   if (!enabled()) throw fail('Auto-payout is not enabled.');
   if (!Number.isFinite(amountTon) || amountTon <= 0) throw fail('Invalid payout amount.');
-  if (amountTon > maxTon()) throw fail('Amount ' + amountTon + ' TON is above the safety cap of ' + maxTon() + ' TON (TON_PAYOUT_MAX_TON). Pay by hand or raise the cap.');
+  if (amountTon > maxTon()) throw fail('Amount ' + amountTon + ' Gram is above the safety cap of ' + maxTon() + ' Gram (TON_PAYOUT_MAX_TON). Pay by hand or raise the cap.');
 
   const { ton, keyPair, contract, client, wallet } = await loadWallet();
   let dest;
   try {
     dest = ton.Address.parse(String(toAddress).trim());
   } catch (e) {
-    throw fail('The player address is not a valid TON address.');
+    throw fail('The player address is not a valid Gram address.');
   }
   const nano = ton.toNano(amountTon.toFixed(9));
   if (nano <= 0n) throw fail('Payout amount rounds to zero.');
 
   // pre-flight: nothing is sent yet, so everything here is safe to retry once fixed
   const bal = await rpc(() => client.getBalance(contract.address));
-  if (bal < nano + ton.toNano('0.05')) throw fail('Payout wallet has only ' + (Number(bal) / 1e9).toFixed(3) + ' TON, needs ' + amountTon + ' + fees. Top it up.');
+  if (bal < nano + ton.toNano('0.05')) throw fail('Payout wallet has only ' + (Number(bal) / 1e9).toFixed(3) + ' Gram, needs ' + amountTon + ' + fees. Top it up.');
   const seqno = await rpc(() => wallet.getSeqno());
 
   const text = String(comment || 'Pond Master withdrawal').slice(0, 100);
