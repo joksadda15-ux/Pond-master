@@ -1,0 +1,692 @@
+// FILE PATH: /lib-game.js  (put directly in the main page of repo: pondmaster-api (server repo), no folder)
+'use strict';
+// ALL game rules live here (on the server), so players cannot cheat by editing the app.
+// Everything in this file is "pure": no database, no network. That makes it easy to test.
+//
+// TWO CURRENCIES
+//   gold  (state key: coins) - bought with Gram / earned from tasks. 10,000 gold = $1. Used ONLY to buy fish and feed.
+//   $POND (state key: pnd)   - produced by fish when they eat. Can be withdrawn. 100,000 $POND = 1 Gram (gram).
+//
+// To change a price / reward / limit later, edit the tables at the top.
+
+const crypto = require('node:crypto');
+
+const MAX_FISH_PER_TYPE = 2; // you can own at most 2 of each fish
+const MAX_FISH = 12; // 6 species x 2
+const MAX_POND = MAX_FISH; // every fish you own swims in the pond (fish are drawn smaller now)
+
+const GOLD_PER_USD = 10000; // 10K gold = $1  (only used for showing prices)
+const POND_PER_TON = 100000; // 100K $POND = 1 gram (Gram)
+const MIN_WITHDRAW = 2000; // minimum $POND per withdraw
+const MAX_PENDING_WD = 3; // a player can have at most 3 unpaid withdraw requests
+
+const FEED_COOLDOWN_MS = 10 * 60 * 1000; // a fish can be fed again 10 minutes after it was fed
+const EAT_MS = 10 * 60 * 1000; // fish eats for 10 minutes, then the $POND reward is ready
+const HAPPY_MS = 3 * 60 * 60 * 1000; // fed (or bought) within the last 3 hours = happy fish, otherwise unhappy
+// Daily reward-ad tasks (Tasks page > Daily). net -> { max: views per day, reward: gold per view }
+// adtask = the special Adsgram "Task" format (<adsgram-task>): a sponsor task, max views per day and gold per completed task.
+// adexium = Adexium interstitial (15/day, 5 gold). gigalink = Giga Pub smart link (2/day, 5 gold, `min` = the user must stay away at least this long).
+const AD_TASKS = { adsgram: { max: 10, reward: 10 }, giga: { max: 15, reward: 5 }, adexium: { max: 15, reward: 5 }, gigalink: { max: 2, reward: 5, min: 12 * 1000 }, adtask: { max: 5, reward: 15 } };
+const ADT_MIN_MS = 4 * 1000; // a reward ad view is only accepted if at least this long passed after "adtstart"
+const AD_MIN_MS = 8 * 1000; // an ad view is only accepted if at least this long passed after "adstart"
+
+// id -> { n: name, p: price in gold }
+const FISH = {
+  clown: { n: 'Clownfish', p: 1000 }, // $0.10
+  tang: { n: 'Blue Tang', p: 3000 }, // $0.30
+  turtle: { n: 'Sea Turtle', p: 7000 }, // $0.70
+  koi: { n: 'Red Koi', p: 15000 }, // $1.50
+  puffer: { n: 'Pufferfish', p: 30000 }, // $3.00
+  angel: { n: 'Angelfish', p: 50000 }, // $5.00
+};
+
+// id -> feed
+//   p       price in gold
+//   min/max $POND the fish makes after eating (happy fish -> near max, unhappy fish -> near min)
+//   buyMax  how many you can BUY per day
+//   ads     how many ads = 1 free feed (0 = cannot be claimed with ads)
+//   adMax   how many ads you can watch per day for this feed
+const FEED = {
+  normal: { n: 'Normal Feed', p: 10, min: 5, max: 10, buyMax: 10, ads: 1, adMax: 10 },
+  silver: { n: 'Silver Feed', p: 30, min: 20, max: 40, buyMax: 10, ads: 1, adMax: 10 },
+  platinum: { n: 'Platinum Feed', p: 70, min: 50, max: 120, buyMax: 10, ads: 2, adMax: 10 },
+  diamond: { n: 'Diamond Feed', p: 150, min: 180, max: 250, buyMax: 5, ads: 3, adMax: 10 },
+  crystal: { n: 'Crystal Feed', p: 250, min: 300, max: 450, buyMax: 10, ads: 0, adMax: 0 },
+  legend: { n: 'Legend Feed', p: 500, min: 600, max: 900, buyMax: 10, ads: 0, adMax: 0 },
+};
+
+const DAILY = [10, 20, 30, 40, 50, 75, 100]; // gold, Day 1 .. Day 7 (then it starts again from Day 1)
+
+// kind 'manual' = claim right away, 'count' = needs a condition
+const TASKS = {
+  news: { reward: 20 },
+  feed: { reward: 30, check: (s) => s.fed >= 3 },
+  three: { reward: 60, check: (s) => s.fishes.length >= 3 },
+  inv1: { reward: 50, check: (s) => s.friends >= 1 },
+  inv3: { reward: 200, check: (s) => s.friends >= 3 },
+};
+
+// ---- Daily & bonus rewards the ADMIN can change from the bot (Admin > 🎁 Daily & Bonus) ----
+// The admin's values are saved in the database (botSettings.bonus). The tables above (DAILY, TASKS) are only the DEFAULTS.
+// api-routes.js reads the saved values and hands them to daily() / task() as p.bonus (never taken from the player's request).
+const BONUS_MAX = 100000; // biggest reward the admin can set (gold)
+const okReward = (v) => Number.isInteger(v) && v >= 1 && v <= BONUS_MAX;
+
+// the 7 daily-login rewards (admin value if it is valid, otherwise the default)
+function dailyTable(b) {
+  const a = b && Array.isArray(b.daily) ? b.daily : null;
+  return a && a.length === DAILY.length && a.every(okReward) ? a.slice() : DAILY.slice();
+}
+// one built-in daily task: { reward, on, link }
+function taskCfg(id, b) {
+  const base = TASKS[id];
+  const o = b && b.tasks && typeof b.tasks === 'object' && has(b.tasks, id) && b.tasks[id] && typeof b.tasks[id] === 'object' ? b.tasks[id] : {};
+  return {
+    reward: okReward(o.reward) ? o.reward : base.reward,
+    on: o.on !== false,
+    link: id === 'news' && typeof o.link === 'string' && /^https?:\/\/[^\s<>"']{4,300}$/i.test(o.link) ? o.link : '',
+  };
+}
+
+const PROMOS = { REEF200: 200 };
+
+// coins: gold for every new friend. pct: % of the gold a friend buys (Gram deposit) that the inviter gets.
+const REFERRAL = { coins: 200, fish: 'clown', pct: 5 };
+const REF_KEEP = 30; // the inviter's document remembers only the last 30 friends (the game shows them page by page)
+
+class GameError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+
+const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+const isId = (v) => typeof v === 'string' && /^[a-z0-9_]{1,16}$/.test(v);
+const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
+
+// random number 0..1 (replaceable in tests)
+const rng = { next: () => crypto.randomInt(0, 1000000) / 1000000 };
+
+function fishById(id) {
+  if (!isId(id) || !has(FISH, id)) throw new GameError('bad_request', 'Unknown fish');
+  return FISH[id];
+}
+function feedById(id) {
+  if (!isId(id) || !has(FEED, id)) throw new GameError('bad_request', 'Unknown feed');
+  return FEED[id];
+}
+
+const newFish = (id, now) => ({ id, b: now, at: 0, until: 0, rw: 0 });
+
+function newState(now) {
+  return {
+    coins: 300,
+    pnd: 0,
+    fishes: [newFish('clown', now)], // every new player starts with a free Clownfish and 3 Normal Feed
+    feed: { normal: 3 },
+    day: dayOf(now),
+    bought: {},
+    ads: {},
+    adp: {},
+    adt: null,
+    adk: {},
+    adkt: null,
+    done: {},
+    fed: 0,
+    friends: 0,
+    refEarn: 0,
+    tk: {},
+    streak: 0,
+    lastDay: '',
+    wd: [],
+    log: [{ t: now, a: 300, l: 'Welcome gift' }],
+  };
+}
+
+// Brings an old player document (from before the two-currency update) up to date. Safe to run many times.
+function migrate(s, now) {
+  if (!Array.isArray(s.fishes)) {
+    s.fishes = [];
+    const inv = s.inv && typeof s.inv === 'object' ? s.inv : {};
+    for (const id of Object.keys(FISH)) {
+      const n = Math.min(MAX_FISH_PER_TYPE, Math.max(0, Math.floor(Number(inv[id]) || 0)));
+      for (let k = 0; k < n; k++) s.fishes.push(newFish(id, now || Date.now()));
+    }
+  }
+  delete s.inv;
+  delete s.pond;
+  delete s.last;
+  if (!s.tk || typeof s.tk !== 'object') s.tk = {}; // finished tasks of the Tasks page: id -> 1 (once) or the day (daily)
+  if (typeof s.pnd !== 'number') s.pnd = 0;
+  // friends invited before this update were paid 100 gold each
+  if (typeof s.refEarn !== 'number') s.refEarn = (s.friends || 0) * 100;
+  if (!s.feed || typeof s.feed !== 'object') s.feed = {};
+  if (!s.bought || typeof s.bought !== 'object') s.bought = {};
+  if (!s.ads || typeof s.ads !== 'object') s.ads = {};
+  if (!s.adp || typeof s.adp !== 'object') s.adp = {};
+  if (!Array.isArray(s.wd)) s.wd = [];
+  if (!Array.isArray(s.refs)) s.refs = []; // last 30 invited friends: { id, n: name, t: joined, a: gold paid for joining, c: commission gold from this friend }
+  if (typeof s.day !== 'string') s.day = '';
+  if (!('adt' in s)) s.adt = null;
+  if (!s.adk || typeof s.adk !== 'object') s.adk = {};
+  if (!('adkt' in s)) s.adkt = null;
+  // The tutorial was removed. A player who had not claimed its free gifts yet gets them now, then the old field is deleted.
+  if (s.tut && typeof s.tut === 'object') {
+    if (!s.tut.f && s.fishes.length < MAX_FISH && !s.fishes.some((f) => f.id === 'clown')) s.fishes.push(newFish('clown', now || Date.now()));
+    if (!s.tut.e) s.feed.normal = (s.feed.normal || 0) + 3;
+  }
+  delete s.tut;
+  if (s.wd.length > 0) s.wdEver = true;
+  pruneHistory(s, now || Date.now());
+  return s;
+}
+
+// new day -> daily limits start again
+function dayRoll(s, now) {
+  const d = dayOf(now);
+  if (s.day !== d) {
+    s.day = d;
+    s.bought = {};
+    s.ads = {};
+    s.adp = {};
+    s.adt = null;
+    s.adk = {};
+    s.adkt = null;
+  }
+}
+
+// ---------- profile history (deposit + withdraw only) ----------
+// The player sees the newest HISTORY_SHOW records. Older finished records are cleaned automatically (TTL):
+// - deposits: only the newest HISTORY_KEEP stay (totals depN/depTon/depGold are kept for ever)
+// - withdrawals: pending / paying / unclear are NEVER removed. Finished ones (paid / rejected) stay for
+//   HISTORY_TTL_DAYS days and at most HISTORY_KEEP of them. Removed PAID ones are added to wdOldN/wdOldTon/wdOldPond
+//   so the admin totals stay correct.
+const HISTORY_SHOW = 15;
+const HISTORY_KEEP = 15;
+const HISTORY_TTL_DAYS = 30;
+function pruneHistory(s, now) {
+  if (Array.isArray(s.deps) && s.deps.length > HISTORY_KEEP) s.deps.length = HISTORY_KEEP;
+  if (!Array.isArray(s.wd)) return;
+  const limit = (now || Date.now()) - HISTORY_TTL_DAYS * 86400000;
+  let settled = 0;
+  const keep = [];
+  for (const w of s.wd) { // s.wd is newest first
+    const open = w.st !== 'paid' && w.st !== 'rejected';
+    if (open) { keep.push(w); continue; }
+    settled++;
+    const when = w.paidAt || w.processedAt || w.t || 0;
+    if (settled <= HISTORY_KEEP && when >= limit) { keep.push(w); continue; }
+    if (w.st === 'paid') {
+      s.wdOldN = (s.wdOldN || 0) + 1;
+      s.wdOldTon = (s.wdOldTon || 0) + (w.ton || 0);
+      s.wdOldPond = (s.wdOldPond || 0) + (w.amt || 0);
+    }
+  }
+  s.wd = keep;
+}
+
+function pushLog(s, amount, label, now, cur) {
+  const e = { t: now, a: amount, l: label };
+  if (cur) e.c = cur;
+  s.log.unshift(e);
+  if (s.log.length > 30) s.log.length = 30;
+}
+function gain(s, amount, label, now) {
+  s.coins += amount;
+  pushLog(s, amount, label, now);
+}
+function gainPond(s, amount, label, now) {
+  s.pnd += amount;
+  pushLog(s, amount, label, now, 'p');
+}
+
+// $POND that fish finished making (eating time is over) but the player did not collect yet
+function pending(s, now) {
+  let a = 0;
+  for (const f of s.fishes) if (f.rw > 0 && f.until <= now) a += f.rw;
+  return a;
+}
+function settle(s, now) {
+  let a = 0;
+  for (const f of s.fishes) {
+    if (f.rw > 0 && f.until <= now) {
+      a += f.rw;
+      f.rw = 0;
+    }
+  }
+  if (a > 0) gainPond(s, a, 'Fish reward', now);
+  return a;
+}
+
+const mood = (f, now) => (now - Math.max(f.at, f.b || 0) <= HAPPY_MS ? 'happy' : 'sad');
+const readyAt = (f) => (f.at ? f.at + FEED_COOLDOWN_MS : 0);
+
+// ---------- actions: (state, params, now) -> message string ----------
+
+function buy(s, p, now) {
+  const f = fishById(p.id);
+  const n = p.qty === undefined ? 1 : p.qty;
+  if (!Number.isInteger(n) || n < 1 || n > MAX_FISH_PER_TYPE) throw new GameError('bad_request', 'Bad quantity');
+  const have = s.fishes.filter((x) => x.id === p.id).length;
+  if (have + n > MAX_FISH_PER_TYPE) throw new GameError('limit', 'You can own only 2 of each fish');
+  const cost = f.p * n;
+  if (s.coins < cost) throw new GameError('no_coins', 'Not enough coins');
+  gain(s, -cost, 'Purchase · ' + f.n + (n > 1 ? ' ×' + n : ''), now);
+  for (let k = 0; k < n; k++) s.fishes.push(newFish(p.id, now));
+  return 'Bought ' + f.n;
+}
+
+function buyfeed(s, p, now) {
+  const f = feedById(p.id);
+  const n = p.qty === undefined ? 1 : p.qty;
+  if (!Number.isInteger(n) || n < 1 || n > 10) throw new GameError('bad_request', 'Bad quantity');
+  dayRoll(s, now);
+  const done = s.bought[p.id] || 0;
+  if (done + n > f.buyMax) throw new GameError('limit', 'Daily buy limit reached');
+  const cost = f.p * n;
+  if (s.coins < cost) throw new GameError('no_coins', 'Not enough coins');
+  gain(s, -cost, 'Purchase · ' + f.n + (n > 1 ? ' ×' + n : ''), now);
+  s.bought[p.id] = done + n;
+  s.feed[p.id] = (s.feed[p.id] || 0) + n;
+  return 'Bought ' + f.n;
+}
+
+// Step 1 of watching an ad: the server writes down WHEN the ad started.
+function adstart(s, p, now) {
+  const f = feedById(p.id);
+  if (!f.ads) throw new GameError('bad_request', 'This feed cannot be claimed with ads');
+  dayRoll(s, now);
+  if ((s.ads[p.id] || 0) >= f.adMax) throw new GameError('limit', 'Daily ad limit reached');
+  s.adt = { id: p.id, at: now };
+  return '';
+}
+
+// Step 2: the ad finished. Accepted only if an ad was started, and enough time passed since then.
+function adview(s, p, now) {
+  const f = feedById(p.id);
+  if (!f.ads) throw new GameError('bad_request', 'This feed cannot be claimed with ads');
+  dayRoll(s, now);
+  const t = s.adt;
+  if (!t || t.id !== p.id) throw new GameError('no_ad', 'Start the ad first');
+  if (now - t.at < AD_MIN_MS) {
+    s.adt = null;
+    throw new GameError('ad_fast', 'Ad was not watched fully');
+  }
+  s.adt = null;
+  if ((s.ads[p.id] || 0) >= f.adMax) throw new GameError('limit', 'Daily ad limit reached');
+  s.ads[p.id] = (s.ads[p.id] || 0) + 1;
+  s.adp[p.id] = (s.adp[p.id] || 0) + 1;
+  if (s.adp[p.id] >= f.ads) {
+    s.adp[p.id] = 0;
+    s.feed[p.id] = (s.feed[p.id] || 0) + 1;
+    return 'Free ' + f.n + ' received';
+  }
+  return 'Ad ' + s.adp[p.id] + '/' + f.ads;
+}
+
+// Daily reward ads (Adsgram 10x / Giga Pub 15x). Step 1: remember when the ad started.
+function adtNet(p) {
+  if (!isId(p.id) || !has(AD_TASKS, p.id)) throw new GameError('bad_request', 'Unknown ad task');
+  return AD_TASKS[p.id];
+}
+function adtstart(s, p, now) {
+  const c = adtNet(p);
+  dayRoll(s, now);
+  if (!s.adk || typeof s.adk !== 'object') s.adk = {};
+  if ((s.adk[p.id] || 0) >= c.max) throw new GameError('limit', 'Daily ad limit reached');
+  s.adkt = { id: p.id, at: now };
+  return '';
+}
+// Step 2: the ad finished. Accepted only if it was started, and enough time passed. Pays gold.
+function adtview(s, p, now) {
+  const c = adtNet(p);
+  dayRoll(s, now);
+  if (!s.adk || typeof s.adk !== 'object') s.adk = {};
+  const t = s.adkt;
+  if (!t || t.id !== p.id) throw new GameError('no_ad', 'Start the ad first');
+  s.adkt = null;
+  if (now - t.at < (c.min || ADT_MIN_MS)) throw new GameError('ad_fast', 'Ad was not watched fully');
+  if ((s.adk[p.id] || 0) >= c.max) throw new GameError('limit', 'Daily ad limit reached');
+  s.adk[p.id] = (s.adk[p.id] || 0) + 1;
+  gain(s, c.reward, 'Ad reward', now);
+  return '+' + c.reward + ' coins';
+}
+
+// give one feed to one fish. The fish eats for 10 minutes, then the reward is ready.
+function feedfish(s, p, now) {
+  const f = feedById(p.id);
+  const i = p.fish;
+  if (!Number.isInteger(i) || i < 0 || i >= s.fishes.length) throw new GameError('bad_request', 'Unknown fish');
+  const fish = s.fishes[i];
+  if (fish.at && now < readyAt(fish)) throw new GameError('not_hungry', 'This fish is not hungry yet');
+  if ((s.feed[p.id] || 0) < 1) throw new GameError('no_feed', 'You have no ' + f.n);
+  settle(s, now); // pay out anything that is already finished
+  // happy fish: the better of two rolls, unhappy fish: the worse of two rolls
+  const a = rng.next(), b = rng.next();
+  const r = mood(fish, now) === 'happy' ? Math.max(a, b) : Math.min(a, b);
+  fish.rw = f.min + Math.round((f.max - f.min) * r);
+  fish.at = now;
+  fish.until = now + EAT_MS;
+  s.feed[p.id] -= 1;
+  s.fed = Math.min(3, (s.fed || 0) + 1);
+  return 'Yum!';
+}
+
+function collect(s, p, now) {
+  const amount = settle(s, now);
+  if (!amount) throw new GameError('nothing', 'Nothing to collect yet');
+  return '+' + amount + ' POND';
+}
+
+function withdraw(s, p, now) {
+  const amount = p.amount;
+  if (!Number.isInteger(amount) || amount < MIN_WITHDRAW) throw new GameError('bad_request', 'Minimum withdraw is ' + MIN_WITHDRAW + ' POND');
+  const addr = typeof p.address === 'string' ? p.address.trim() : '';
+  const ok = /^[A-Za-z0-9_-]{48}$/.test(addr) || /^-?[0-9]:[0-9a-fA-F]{64}$/.test(addr);
+  if (!ok) throw new GameError('bad_address', 'Invalid Gram wallet address');
+  settle(s, now);
+  if (s.pnd < amount) throw new GameError('no_pond', 'Not enough POND');
+  if (s.wd.filter((w) => w.st === 'pending' || w.st === 'paying' || w.st === 'unclear').length >= MAX_PENDING_WD) throw new GameError('limit', 'Wait until your earlier withdraw requests are paid');
+  s.pnd -= amount;
+  pushLog(s, -amount, 'Withdraw', now, 'p');
+  s.wd.unshift({ id: 'w' + now, t: now, amt: amount, ton: amount / POND_PER_TON, addr, st: 'pending' });
+  s.wdEver = true; // stays true even after old withdraw records are cleaned
+  pruneHistory(s, now);
+  return 'Withdraw request sent';
+}
+
+function daily(s, p, now) {
+  const today = dayOf(now);
+  if (s.lastDay === today) throw new GameError('already', 'Already claimed today');
+  const yesterday = dayOf(now - 86400000);
+  s.streak = s.lastDay === yesterday ? (s.streak % 7) + 1 : 1;
+  s.lastDay = today;
+  const r = dailyTable(p.bonus)[s.streak - 1];
+  gain(s, r, 'Daily login', now);
+  return '+' + r + ' coins';
+}
+
+function task(s, p, now) {
+  if (!isId(p.id) || !has(TASKS, p.id)) throw new GameError('bad_request', 'Unknown task');
+  const t = TASKS[p.id];
+  const c = taskCfg(p.id, p.bonus); // reward + on/off set by the admin
+  if (!c.on) throw new GameError('gone', 'Task is not available any more');
+  if (s.done[p.id]) throw new GameError('already', 'Task already done');
+  if (t.check && t.check(s)) {
+    s.done[p.id] = 1;
+    gain(s, c.reward, 'Task reward', now);
+    return '+' + c.reward + ' coins';
+  }
+  if (p.id === 'news') {
+    // NOTE: honor system for now. Later we can verify channel membership with the bot.
+    s.done.news = 1;
+    gain(s, c.reward, 'Task reward', now);
+    return '+' + c.reward + ' coins';
+  }
+  throw new GameError('not_ready', 'Task is not finished yet');
+}
+
+function promo(s, p, now) {
+  const code = typeof p.code === 'string' ? p.code.trim().toUpperCase() : '';
+  if (!/^[A-Z0-9]{1,32}$/.test(code) || !has(PROMOS, code)) throw new GameError('bad_code', 'Invalid code');
+  const key = 'promo_' + code;
+  if (s.done[key]) throw new GameError('already', 'Code already used');
+  s.done[key] = 1;
+  gain(s, PROMOS[code], 'Promo code · ' + code, now);
+  return '+' + PROMOS[code] + ' coins';
+}
+
+// reward for the person who invited a new player
+function creditReferral(s, now, friend) {
+  s.friends += 1;
+  s.refEarn = (s.refEarn || 0) + REFERRAL.coins;
+  gain(s, REFERRAL.coins, 'Friend joined', now);
+  const have = s.fishes.filter((x) => x.id === REFERRAL.fish).length;
+  if (have < MAX_FISH_PER_TYPE) s.fishes.push(newFish(REFERRAL.fish, now));
+  // remember the newest friends only (the list never grows past REF_KEEP)
+  if (friend && friend.id) {
+    if (!Array.isArray(s.refs)) s.refs = [];
+    s.refs.unshift({ id: friend.id, n: String(friend.name || '').slice(0, 32), t: now, a: REFERRAL.coins, c: 0 });
+    if (s.refs.length > REF_KEEP) s.refs.length = REF_KEEP;
+  }
+}
+
+// ---- Tasks page (exclusive / partner / earn tasks live in the database, see lib-tasks.js) ----
+const TK_KEEP = 300; // a player remembers at most this many finished tasks (the oldest are forgotten)
+function taskIsDone(s, id, daily, now) {
+  const v = s.tk && s.tk[id];
+  return daily ? v === dayOf(now) : !!v;
+}
+function taskMark(s, id, daily, now) {
+  if (!s.tk || typeof s.tk !== 'object') s.tk = {};
+  delete s.tk[id];
+  s.tk[id] = daily ? dayOf(now) : 1;
+  const keys = Object.keys(s.tk);
+  for (let i = 0; i < keys.length - TK_KEEP; i++) delete s.tk[keys[i]];
+}
+
+// inviter's share of the gold a friend bought (rounded down)
+function creditCommission(s, boughtGold, now, friendId) {
+  const c = Math.floor((boughtGold * REFERRAL.pct) / 100);
+  if (c < 1 || s.banned) return 0;
+  s.refEarn = (s.refEarn || 0) + c;
+  gain(s, c, 'Referral commission', now);
+  // show it next to that friend (only if the friend is still in the saved friends list)
+  if (friendId && Array.isArray(s.refs)) {
+    const r = s.refs.find((x) => x.id === friendId);
+    if (r) r.c = (r.c || 0) + c;
+  }
+  return c;
+}
+
+// TTL (auto-delete): an account with no money in it can be removed by MongoDB after IDLE_DELETE_DAYS of silence.
+// "gc" (true/false) is kept on every player by mutate() in lib-store.js, the TTL index only looks at gc:true accounts.
+// Never disposable: anyone who deposited, ever asked for a withdrawal, or holds real value.
+const IDLE_DELETE_DAYS = 90;
+const BANNED_DELETE_DAYS = 60;
+const TASK_KEEP_DAYS = 15; // a task that is full (finished) is deleted by MongoDB this many days later
+const GC_MAX_GOLD = 5000;
+function disposable(s) {
+  let waiting = 0;
+  for (const f of s.fishes || []) waiting += f.rw || 0;
+  return (
+    (s.pnd || 0) + waiting < MIN_WITHDRAW &&
+    (s.coins || 0) < GC_MAX_GOLD &&
+    !(s.depN > 0) &&
+    !(s.depGold > 0) &&
+    !s.wdEver &&
+    (!Array.isArray(s.wd) || s.wd.length === 0)
+  );
+}
+
+// ---------- admin operations (used by the Telegram admin bot, lib-admin.js) ----------
+// They only change the player document; saving / retrying is done by mutate() in lib-store.js.
+
+// actions a LOCKED account cannot do (it can still open the game, look around and top up gold)
+const LOCK_BLOCKED = ['feedfish', 'collect', 'withdraw', 'adstart', 'adview', 'adtstart', 'adtview', 'daily', 'task', 'promo'];
+
+const findWd = (s, wid) => (Array.isArray(s.wd) ? s.wd.find((w) => w.id === wid) : null) || null;
+function needWd(s, wid, states) {
+  const w = findWd(s, wid);
+  if (!w) throw new GameError('no_wd', 'Withdrawal not found');
+  if (!states.includes(w.st)) throw new GameError('wd_state', 'Withdrawal is already ' + w.st);
+  return w;
+}
+// pending -> paying (taken for auto-pay: nobody else can pay it at the same time)
+function wdStartPay(s, wid, now) {
+  const w = needWd(s, wid, ['pending']);
+  w.st = 'paying';
+  w.payAt = now;
+  return w;
+}
+// auto-pay failed and nothing was sent: back to pending so the admin can retry
+function wdBack(s, wid, err) {
+  const w = needWd(s, wid, ['paying']);
+  w.st = 'pending';
+  w.err = String(err || '').slice(0, 200);
+  return w;
+}
+// auto-pay result unknown: the admin must look at the payout wallet
+function wdUnclear(s, wid, err) {
+  const w = needWd(s, wid, ['paying']);
+  w.st = 'unclear';
+  w.err = String(err || '').slice(0, 200);
+  return w;
+}
+function wdPaid(s, wid, info, now) {
+  const w = needWd(s, wid, ['pending', 'paying', 'unclear']);
+  w.st = 'paid';
+  w.paidAt = now;
+  w.by = info && info.by ? info.by : 'manual';
+  if (info && info.tx) w.tx = String(info.tx).slice(0, 80);
+  delete w.err;
+  return w;
+}
+function wdReject(s, wid, refund, reason, now) {
+  const w = needWd(s, wid, ['pending', 'unclear']);
+  if (refund) {
+    s.pnd += w.amt;
+    pushLog(s, w.amt, 'Withdraw refund', now, 'p');
+  }
+  w.st = 'rejected';
+  w.processedAt = now;
+  w.refunded = !!refund;
+  w.reason = String(reason || '').slice(0, 80);
+  return w;
+}
+function setLock(s, on, reason, now) {
+  if (on) {
+    s.locked = true;
+    s.lockedAt = now;
+    s.lockedReason = String(reason || 'admin').slice(0, 60);
+  } else {
+    s.locked = false;
+    delete s.lockedAt;
+    delete s.lockedReason;
+  }
+}
+// ban: pending withdrawals are rejected and refunded (the money stays in the banned account)
+function setBan(s, on, now) {
+  if (on) {
+    let n = 0;
+    for (const w of s.wd) if (w.st === 'pending') { wdReject(s, w.id, true, 'banned', now); n++; }
+    s.banned = true;
+    s.bannedAt = new Date(now); // starts the 60 day auto-delete (see lib-dbhealth.js)
+    return n;
+  }
+  s.banned = false;
+  delete s.bannedAt;
+  return 0;
+}
+// scam: reject every open withdrawal WITHOUT refund, take all balances, ban for ever
+function scamPlayer(s, now) {
+  let n = 0;
+  for (const w of s.wd) if (w.st === 'pending' || w.st === 'unclear') { wdReject(s, w.id, false, 'scam', now); n++; }
+  const seized = { coins: s.coins, pnd: s.pnd };
+  s.coins = 0;
+  s.pnd = 0;
+  for (const f of s.fishes) f.rw = 0;
+  s.banned = true;
+  s.bannedAt = new Date(now);
+  s.scam = true;
+  return { seized, rejected: n };
+}
+// give (or take, negative amount) gold or $POND
+function adminGive(s, cur, amount, now) {
+  if (!Number.isInteger(amount) || amount === 0 || Math.abs(amount) > 1e9) throw new GameError('bad_request', 'Bad amount');
+  if (cur === 'gold') {
+    if (s.coins + amount < 0) throw new GameError('no_coins', 'Player has only ' + s.coins + ' gold');
+    gain(s, amount, 'Admin gift', now);
+  } else if (cur === 'pond') {
+    if (s.pnd + amount < 0) throw new GameError('no_pond', 'Player has only ' + s.pnd + ' POND');
+    gainPond(s, amount, 'Admin gift', now);
+  } else throw new GameError('bad_request', 'Bad currency');
+}
+
+const ACTIONS = { buy, buyfeed, adstart, adview, adtstart, adtview, feedfish, collect, withdraw, daily, task, promo };
+
+const STATE_KEYS = ['locked', 'deps', 'coins', 'pnd', 'fishes', 'feed', 'day', 'bought', 'ads', 'adp', 'adk', 'done', 'fed', 'friends', 'refEarn', 'refs', 'streak', 'lastDay', 'wd', 'log'];
+
+function publicState(doc) {
+  const o = {};
+  for (const k of STATE_KEYS) o[k] = doc[k];
+  return o;
+}
+
+// extra = { adsOn: boolean, withdrawOn: boolean, bonus }
+function publicConfig(extra) {
+  extra = extra || {};
+  return {
+    adsOn: !!extra.adsOn,
+    adTasks: AD_TASKS,
+    withdrawOn: extra.withdrawOn !== false,
+    maxFish: MAX_FISH,
+    maxPond: MAX_POND,
+    perType: MAX_FISH_PER_TYPE,
+    goldPerUsd: GOLD_PER_USD,
+    pondPerTon: POND_PER_TON,
+    minWithdraw: MIN_WITHDRAW,
+    cooldownMs: FEED_COOLDOWN_MS,
+    eatMs: EAT_MS,
+    happyMs: HAPPY_MS,
+    catalog: Object.entries(FISH).map(([id, f]) => ({ id, n: f.n, p: f.p })),
+    feeds: Object.entries(FEED).map(([id, f]) => ({ id, n: f.n, p: f.p, min: f.min, max: f.max, buyMax: f.buyMax, ads: f.ads, adMax: f.adMax })),
+    daily: dailyTable(extra.bonus),
+    // only the tasks the admin has not switched off; news also carries the channel link
+    tasks: Object.keys(TASKS)
+      .map((id) => ({ id, ...taskCfg(id, extra.bonus) }))
+      .filter((x) => x.on)
+      .map((x) => (x.link ? { id: x.id, reward: x.reward, link: x.link } : { id: x.id, reward: x.reward })),
+    referral: REFERRAL,
+  };
+}
+
+module.exports = {
+  GameError,
+  ACTIONS,
+  DAILY,
+  TASKS,
+  BONUS_MAX,
+  dailyTable,
+  taskCfg,
+  FISH,
+  FEED,
+  MAX_POND,
+  MAX_FISH,
+  MIN_WITHDRAW,
+  POND_PER_TON,
+  rng,
+  LOCK_BLOCKED,
+  findWd,
+  wdStartPay,
+  wdBack,
+  wdUnclear,
+  wdPaid,
+  wdReject,
+  setLock,
+  setBan,
+  scamPlayer,
+  adminGive,
+  newState,
+  migrate,
+  dayRoll,
+  pending,
+  settle,
+  pruneHistory,
+  HISTORY_SHOW,
+  mood,
+  creditReferral,
+  creditCommission,
+  gain,
+  taskIsDone,
+  taskMark,
+  disposable,
+  IDLE_DELETE_DAYS,
+  BANNED_DELETE_DAYS,
+  TASK_KEEP_DAYS,
+  GC_MAX_GOLD,
+  publicState,
+  publicConfig,
+  dayOf,
+};
