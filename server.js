@@ -7,6 +7,7 @@ const { MongoStore } = require('./lib-store');
 const { createApp } = require('./api-routes');
 const tasks = require('./lib-tasks');
 const tg = require('./lib-tg');
+const settings = require('./lib-settings');
 
 async function main() {
   const cfg = config.load();
@@ -17,6 +18,7 @@ async function main() {
   }
 
   const store = await MongoStore.connect(cfg.mongoUri, cfg.dbName);
+  await settings.start(store, cfg); // non-secret settings live in MongoDB (see lib-settings.js)
   const server = http.createServer(createApp({ cfg, store }));
 
   // protection against slow / hanging connections (slowloris)
@@ -36,9 +38,9 @@ async function main() {
   // Keep Render awake: the free plan sleeps after 15 minutes without a visitor.
   // Every 10 minutes the server asks its OWN public address /healthz (no data, no database), which counts as a visitor.
   // Address: RENDER_EXTERNAL_URL (Render sets it by itself) or KEEP_AWAKE_URL (set it on Render if you want another one).
-  // Turn off with KEEP_AWAKE=0 (for example after moving to a VPS).
-  if (process.env.KEEP_AWAKE !== '0') {
-    const selfUrl = (process.env.KEEP_AWAKE_URL || process.env.RENDER_EXTERNAL_URL || 'https://api.pondmaster.click').replace(/\/+$/, '') + '/healthz';
+  // On a VPS (no RENDER_EXTERNAL_URL) this is off automatically. Turn off anywhere with KEEP_AWAKE=0.
+  if (process.env.KEEP_AWAKE !== '0' && (process.env.RENDER_EXTERNAL_URL || process.env.KEEP_AWAKE_URL)) {
+    const selfUrl = (process.env.KEEP_AWAKE_URL || process.env.RENDER_EXTERNAL_URL).replace(/\/+$/, '') + '/healthz';
     const ping = () => {
       fetch(selfUrl, { signal: AbortSignal.timeout(10000) }).catch(() => { /* next try in 10 minutes */ });
     };
@@ -48,7 +50,7 @@ async function main() {
 
   // AUTO DEPOSIT CHECK (cron): every minute the server looks for paid "Create Task" orders and makes the task by itself,
   // so the player does not have to tap "I paid". If there is no unpaid order, nothing is called. Turn off: DEPOSIT_CRON=0.
-  if (process.env.DEPOSIT_CRON !== '0' && cfg.depositAddress) {
+  if (process.env.DEPOSIT_CRON !== '0') { // sweepOrders does nothing while cfg.depositAddress is empty (it can now be set in MongoDB later)
     let running = false;
     const sweep = async () => {
       if (running) return; // never two at the same time
