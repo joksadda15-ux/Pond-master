@@ -36,7 +36,9 @@ const TGRASS = { min: 30, max: 80, daily: 30, minWaitSec: 8, pendingTtlMin: 360,
 const MAX_TITLE = 60;
 const TOKEN_MAX_SEC = 900;
 const ORDER_SHOW_MIN = 15; // the payment screen counts down 15 minutes
-const ORDER_GRACE_MS = 7 * 24 * 3600 * 1000; // a late payment is still accepted for 7 days
+const ORDER_GRACE_MS = 7 * 24 * 3600 * 1000; // the "I paid" button and the checker still match an unpaid order made within this time (until it is cancelled)
+const ORDER_LIFE_MS = ORDER_SHOW_MIN * 60000; // an order is shown to the player (and blocks a new one) for 15 minutes only
+const ORDER_CANCEL_AFTER_MS = (ORDER_SHOW_MIN + 2) * 60000; // unpaid after 15 min + 2 min (for the blockchain to show a last-second payment) -> cancelled by the checker
 const MIN_ACCEPT_RATIO = 0.97;
 const LIST_FETCH = 200; // the newest tasks of a category that are read from the database
 const PER_PAGE = 10; // tasks shown per page in the game
@@ -224,7 +226,7 @@ async function create(ctx, body) {
   }
   const open = await ctx.store.tasksCount({ by: ctx.uid, on: true });
   if (open >= MAX_OPEN_USER_TASKS) throw ge('limit', 'You already have ' + MAX_OPEN_USER_TASKS + ' running tasks');
-  const since = ctx.now - ORDER_GRACE_MS;
+  const since = ctx.now - ORDER_LIFE_MS;
   const ex = await ctx.store.ordPending(ctx.uid, since);
   // An unpaid order already exists: show it again (the player may have paid it already). Cancel it first to start a new one.
   if (ex) return { order: orderView(ctx.cfg, ex), existing: true };
@@ -298,30 +300,38 @@ async function fulfilOrder(store, o, hit, now) {
 // even if the player closed the game. Returns the list of finished orders.
 async function sweepOrders({ store, cfg, now }, fetchIncoming) {
   if (!cfg.depositAddress) return [];
-  const orders = await store.ordListPending(now - ORDER_GRACE_MS, 50);
+  const orders = await store.ordListPending(0, 50); // every unpaid order, oldest first (also very old ones, so nothing stays "pending" for ever)
   if (!orders.length) return [];
   let txs;
   try {
     txs = await (fetchIncoming || deposit.fetchIncoming)(cfg);
   } catch (e) {
-    return []; // toncenter busy: try again next minute
+    return []; // toncenter busy: try again next minute (nothing is cancelled without a successful look at the wallet)
   }
   const out = [];
+  out.cancelled = []; // orders not paid within 15 minutes: { uid, title }
   const used = new Set();
   for (const o of orders) {
     const hit = txs.find((x) => x.comment === o.memo && x.nano >= o.nano * MIN_ACCEPT_RATIO && !used.has(x.hash));
-    if (!hit) continue;
-    used.add(hit.hash);
-    if (await store.ordHasTx(hit.hash)) continue;
-    const r = await fulfilOrder(store, o, hit, now);
-    if (r) out.push(r);
+    if (hit) {
+      used.add(hit.hash);
+      if (await store.ordHasTx(hit.hash)) continue;
+      const r = await fulfilOrder(store, o, hit, now);
+      if (r) out.push(r);
+      continue;
+    }
+    // no payment found: after 15 min (+2 min grace) the order is cancelled (atomic, only if it is still pending)
+    if (now - o.createdAt > ORDER_CANCEL_AFTER_MS) {
+      const done = await store.ordResolve(o._id, 'cancelled', { ttlAt: new Date(now), auto: true });
+      if (done) out.cancelled.push({ uid: o.uid, title: o.draft && o.draft.title });
+    }
   }
   return out;
 }
 
 async function mine(ctx) {
   const rows = await ctx.store.tasksFind({ by: ctx.uid }, 20, 0);
-  const o = await ctx.store.ordPending(ctx.uid, ctx.now - ORDER_GRACE_MS);
+  const o = await ctx.store.ordPending(ctx.uid, ctx.now - ORDER_LIFE_MS);
   return {
     mine: rows.map((t) => ({ id: t._id, title: t.title, done: t.done || 0, max: t.max || 0, on: !!t.on, vt: t.vt })),
     order: o ? orderView(ctx.cfg, o) : null,
