@@ -29,8 +29,7 @@ function load(env = process.env) {
     depositAddress: (env.DEPOSIT_ADDRESS || '').trim(),
     tonApiKey: env.TONCENTER_KEY || '', // optional (free key from @tonapibot) - avoids rate limits
     coinPerTon: Number(env.COIN_PER_TON) || 25000, // gold coins per 1 TON (10,000 gold = $1, so set this to TON price in USD x 10,000)
-    // Ads: keep OFF until a real ad network is connected (otherwise players could claim free feed).
-    // Set ADS_ENABLED=1 on Render to switch the "watch ad" buttons on.
+    // Ads (Adsgram is approved): set ADS_ENABLED=1 on Render to switch the "watch ad" buttons on.
     adsEnabled: env.ADS_ENABLED === '1',
     // Admin panel (Telegram bot). ADMIN_ID = your numeric Telegram id (several: 111,222).
     adminIds: list(env.ADMIN_ID, ''),
@@ -44,6 +43,10 @@ function load(env = process.env) {
     maxPerDevice: env.MAX_ACCOUNTS_PER_DEVICE === undefined ? 2 : Math.max(0, Number(env.MAX_ACCOUNTS_PER_DEVICE) || 0),
     maxPerIp: env.MAX_ACCOUNTS_PER_IP === undefined ? 5 : Math.max(0, Number(env.MAX_ACCOUNTS_PER_IP) || 0),
     gameUrl: env.GAME_URL || 'https://pondmaster.click',
+    // Promo codes made in the admin bot are posted here automatically (the bot must be admin of this channel).
+    promoChannel: env.PROMO_CHANNEL || '@Zero_Team_reedem',
+    // Link used by the button under the promo post in the channel (opens the mini app inside Telegram).
+    botLink: env.BOT_LINK || 'https://t.me/Pond_master_bot/Play',
     proofChannel: env.PROOF_CHANNEL || '', // optional: paid withdrawals are posted here (bot must be admin), e.g. @pond_proofs
   };
 }
