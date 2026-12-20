@@ -5,6 +5,8 @@ const http = require('node:http');
 const config = require('./config');
 const { MongoStore } = require('./lib-store');
 const { createApp } = require('./api-routes');
+const tasks = require('./lib-tasks');
+const tg = require('./lib-tg');
 
 async function main() {
   const cfg = config.load();
@@ -42,6 +44,28 @@ async function main() {
     };
     setInterval(ping, 10 * 60 * 1000).unref();
     setTimeout(ping, 60 * 1000).unref();
+  }
+
+  // AUTO DEPOSIT CHECK (cron): every minute the server looks for paid "Create Task" orders and makes the task by itself,
+  // so the player does not have to tap "I paid". If there is no unpaid order, nothing is called. Turn off: DEPOSIT_CRON=0.
+  if (process.env.DEPOSIT_CRON !== '0' && cfg.depositAddress) {
+    let running = false;
+    const sweep = async () => {
+      if (running) return; // never two at the same time
+      running = true;
+      try {
+        const done = await tasks.sweepOrders({ store, cfg, now: Date.now() });
+        for (const r of done) {
+          tg.send(r.uid, `✅ <b>Payment received!</b>\n📌 ${tg.esc(r.task.title)} · ${r.task.max} completions\nYour task is now live on the Tasks page.`).catch(() => {});
+          for (const id of cfg.adminIds) tg.send(id, `🆕 <b>Player task bought (auto)</b>\n👤 <code>${r.uid}</code>\n📌 ${tg.esc(r.task.title)} · ${r.task.max} completions · 💎 ${r.ton} Gram`).catch(() => {});
+        }
+      } catch (e) {
+        console.error(JSON.stringify({ level: 'warn', msg: 'deposit cron: ' + String(e && e.message).slice(0, 120) }));
+      } finally {
+        running = false;
+      }
+    };
+    setInterval(sweep, 60 * 1000).unref();
   }
 
   const stop = (sig) => {
