@@ -41,6 +41,8 @@ function load(env = process.env) {
     turnstileSecret: env.TURNSTILE_SECRET || '',
     // Account limits per device / per internet address (IP). 0 = no limit. Mobile networks share IPs, so the IP limit is higher.
     maxPerDevice: env.MAX_ACCOUNTS_PER_DEVICE === undefined ? 2 : Math.max(0, Number(env.MAX_ACCOUNTS_PER_DEVICE) || 0),
+    // Same phone, different Telegram accounts: accounts with the same phone fingerprint AND the same internet address. 0 = off.
+    maxPerFp: env.MAX_ACCOUNTS_PER_FP === undefined ? 2 : Math.max(0, Number(env.MAX_ACCOUNTS_PER_FP) || 0),
     maxPerIp: env.MAX_ACCOUNTS_PER_IP === undefined ? 5 : Math.max(0, Number(env.MAX_ACCOUNTS_PER_IP) || 0),
     gameUrl: env.GAME_URL || 'https://pondmaster.click',
     // Promo codes made in the admin bot are posted here automatically (the bot must be admin of this channel).
