@@ -303,9 +303,9 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
     // Deposit check: the server itself reads the blockchain. The player's request body is NOT used.
     let params = body;
     let S = null;
-    if (name === 'checkdep' || name === 'withdraw' || name === 'daily' || name === 'task' || name === 'adtstart' || name === 'adtview') S = await settings(store, cfg);
+    if (name === 'checkdep' || name === 'withdraw' || name === 'daily' || name === 'task' || name === 'promo' || name === 'adtstart' || name === 'adtview') S = await settings(store, cfg);
     // the reward amounts come from the admin's settings in the database, never from the player's request
-    if (name === 'daily' || name === 'task' || name === 'adtstart' || name === 'adtview') params = Object.assign({}, body, { bonus: S.bonus });
+    if (name === 'daily' || name === 'task' || name === 'promo' || name === 'adtstart' || name === 'adtview') params = Object.assign({}, body, { bonus: S.bonus });
     if (name === 'checkdep') {
       if (!cfg.depositAddress) throw new HttpError(503, 'no_deposit', 'Deposit is not available yet');
       if (!S.depositOn) throw new HttpError(503, 'deposits_off', 'Deposits are paused for a short time');
@@ -338,6 +338,11 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
       },
       now
     );
+    // an admin promo code was accepted: count the use (the limit is checked inside game.promo)
+    if (name === 'promo') {
+      const code = String(body.code || '').trim().toUpperCase();
+      if (game.PROMOS[code] === undefined) store.promoUse(code).catch(() => {});
+    }
     // pay the inviter. The player's deposit is already saved, so a problem here must not fail the request.
     if (boughtGold > 0 && doc.ref) {
       try {

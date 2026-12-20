@@ -41,6 +41,11 @@ class MemStore {
   async setCfg(patch) {
     this.cfg = { ...(this.cfg || {}), ...patch };
   }
+  async promoUse(code) {
+    const b = this.cfg && this.cfg.bonus;
+    const p = b && b.promos && b.promos[code];
+    if (p) p.used = (p.used || 0) + 1;
+  }
   _all() {
     return [...this.docs.values()].map((d) => JSON.parse(JSON.stringify(d)));
   }
@@ -306,6 +311,12 @@ class MongoStore {
   async setCfg(patch) {
     await this.db.collection('botSettings').updateOne({ _id: 'cfg' }, { $set: patch }, { upsert: true });
     this._cfgAt = 0;
+  }
+  // +1 use for an admin promo code (one atomic update, so many players claiming at once are all counted)
+  async promoUse(code) {
+    if (!/^[A-Z0-9]{1,32}$/.test(code)) return;
+    const k = 'bonus.promos.' + code;
+    await this.db.collection('botSettings').updateOne({ _id: 'cfg', [k]: { $exists: true } }, { $inc: { [k + '.used']: 1 } });
   }
 
   // ---- admin queries ----
