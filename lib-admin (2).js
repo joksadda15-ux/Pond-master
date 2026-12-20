@@ -1,0 +1,1006 @@
+// FILE PATH: /lib-admin.js  (put directly in the main page of repo: pondmaster-api (server repo), no folder)
+'use strict';
+// 👑 Pond Master ADMIN PANEL - lives inside your Telegram bot (inline buttons), only for ADMIN_ID.
+//   📊 Dashboard   💸 Withdrawals (approve / auto-pay / reject / scam)   👤 User lookup (lock / ban / give gold)
+//   🔒 Locked users   💰 Deposits (gold)   ⚙️ Settings   💳 Payout wallet   🗄 Database health
+//   🎁 Daily & Bonus (daily-login rewards + the 5 built-in daily tasks: reward / ON-OFF / news link)   📋 Tasks (custom tasks)
+// Telegram sends every button tap / message to POST /api/bot (see api-routes.js) and it ends up in handleUpdate().
+
+const crypto = require('crypto');
+const game = require('./lib-game');
+const { mutate, settings } = require('./lib-store');
+const tg = require('./lib-tg');
+const payout = require('./lib-payout');
+const dbh = require('./lib-dbhealth');
+const tasks = require('./lib-tasks');
+
+const { esc } = tg;
+const BD = 6 * 3600 * 1000;
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const p2 = (n) => String(n).padStart(2, '0');
+// Bangladesh time (UTC+6), e.g. "13 Nov 2026, 07:12 PM"
+const fmtBD = (ms) => {
+  if (!ms) return 'unknown';
+  const x = new Date(Number(ms) + BD);
+  const h = x.getUTCHours();
+  return `${x.getUTCDate()} ${MON[x.getUTCMonth()]} ${x.getUTCFullYear()}, ${p2(h % 12 || 12)}:${p2(x.getUTCMinutes())} ${h < 12 ? 'AM' : 'PM'}`;
+};
+const ago = (ms, now) => {
+  const m = Math.max(0, Math.floor((now - ms) / 60000));
+  return m < 60 ? m + ' min ago' : m < 2880 ? Math.floor(m / 60) + ' h ago' : Math.floor(m / 1440) + ' days ago';
+};
+const n0 = (n) => Number(n || 0).toLocaleString('en');
+const ton4 = (n) => Number(n || 0).toFixed(4);
+const nm = (u) => esc(u.name || 'Player') + (u.username ? ' (@' + esc(u.username) + ')' : '');
+
+const MENU = {
+  inline_keyboard: [
+    [{ text: '📊 Dashboard', callback_data: 'a_stats' }, { text: '💸 Withdrawals', callback_data: 'a_wd:0' }],
+    [{ text: '👤 User Lookup', callback_data: 'a_user' }, { text: '🔒 Locked Users', callback_data: 'a_lk:locked:0' }],
+    [{ text: '🚫 Banned Users', callback_data: 'a_lk:banned:0' }],
+    [{ text: '⚙️ Settings', callback_data: 'a_cfg' }, { text: '💳 Payout Wallet', callback_data: 'a_payout' }],
+    [{ text: '📋 Tasks', callback_data: 'a_tk' }, { text: '📢 Broadcast', callback_data: 'a_bc' }],
+    [{ text: '🎁 Daily & Bonus', callback_data: 'a_bn' }, { text: '📺 Ads Settings', callback_data: 'a_ad' }],
+    [{ text: '🐟 Fish Limits', callback_data: 'a_fl' }, { text: '🗄 Database Health', callback_data: 'a_dbh' }],
+    [{ text: '🎟 Promo Codes', callback_data: 'a_pr' }],
+  ],
+};
+const BACK = { inline_keyboard: [[{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]] };
+const cancelKb = (to) => ({ inline_keyboard: [[{ text: '◀️ Cancel', callback_data: to || 'a_menu' }]] });
+const TITLE = '👑 <b>Pond Master Admin Panel</b>';
+
+// what the admin is typing right now (lives in memory; lost if the server restarts - just tap the button again)
+const state = new Map();
+
+// ---------- player notifications ----------
+const tell = (uid, text) => tg.send(uid, text).catch(() => {});
+
+// ---------- Tasks page (admin makes / removes tasks) ----------
+const CAT_UI = { daily: ['📅', 'Daily'], exclusive: ['⭐', 'Exclusive'], partner: ['🤝', 'Partner'], earn: ['💰', 'Earn'] };
+const TK_PER = 6;
+const TK_HELP = {
+  daily: 'comes back every day',
+  exclusive: 'one-time task',
+  partner: 'sponsor / partner task (players who paid for a task also show here)',
+  earn: 'PTC site, video, small job on another site',
+};
+async function tasksMenu(store) {
+  const rows = [];
+  let text = '📋 <b>Tasks</b>\n\nTap a category to see / remove its tasks, or ➕ to add one.\n';
+  for (const c of tasks.CATS) {
+    const on = await store.tasksCount({ cat: c, on: true });
+    const all = await store.tasksCount({ cat: c });
+    text += `\n${CAT_UI[c][0]} <b>${CAT_UI[c][1]}</b>: ${on} running · ${all} total`;
+    rows.push([{ text: `${CAT_UI[c][0]} ${CAT_UI[c][1]} (${on})`, callback_data: `a_tkl:${c}:0` }, { text: '➕ Add', callback_data: 'tkn_' + c }]);
+  }
+  rows.push([{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]);
+  return { text, kb: { inline_keyboard: rows } };
+}
+async function tasksList(store, cat, page) {
+  const rows = await store.tasksFind({ cat }, TK_PER + 1, page * TK_PER);
+  const more = rows.length > TK_PER;
+  const list = rows.slice(0, TK_PER);
+  let text = `${CAT_UI[cat][0]} <b>${CAT_UI[cat][1]} tasks</b>${list.length ? '' : '\n\nNo tasks yet.'}\n`;
+  const kb = [];
+  for (const t of list) {
+    const lim = t.max ? `${t.done || 0}/${t.max}` : `${t.done || 0}`;
+    text += `\n${t.on ? '🟢' : '⚪'} ${t.logo ? '🖼 ' : ''}<b>${esc(t.title)}</b>${t.by ? ' 👤' + t.by : ''}\n   ${t.vt === 'api' ? esc(t.ch) : esc(t.link).slice(0, 50)} · ${n0(t.reward)} gold · done ${lim}${t.rep === 'daily' && t.cat !== 'daily' ? ' · daily' : ''}\n`;
+    kb.push([{ text: (t.on ? '⏸ ' : '▶️ ') + t.title.slice(0, 30), callback_data: 'tkt_' + t._id }]);
+    kb.push([{ text: '✏️ Reward', callback_data: 'tkr_' + t._id }, { text: t.logo ? '🖼 Change logo' : '🖼 Add logo', callback_data: 'tkl_' + t._id }, { text: '🗑', callback_data: 'tkx_' + t._id }]);
+  }
+  const nav = [];
+  if (page > 0) nav.push({ text: '⬅️ Prev', callback_data: `a_tkl:${cat}:${page - 1}` });
+  if (more) nav.push({ text: 'Next ➡️', callback_data: `a_tkl:${cat}:${page + 1}` });
+  if (nav.length) kb.push(nav);
+  kb.push([{ text: '➕ Add task', callback_data: 'tkn_' + cat }], [{ text: '◀️ Tasks', callback_data: 'a_tk' }]);
+  return { text, kb: { inline_keyboard: kb } };
+}
+
+// ---------- Daily & Bonus (admin changes the daily-login rewards and the built-in daily tasks) ----------
+// Saved in the database (botSettings.bonus). Players see the change within ~15 seconds. Defaults live in lib-game.js.
+const BN_TASKS = {
+  news: ['📣', 'Check in on news channel'],
+  feed: ['🐟', 'Feed your fish 3 times'],
+  three: ['🌊', 'Keep 3 fish in the pond'],
+  inv1: ['🎁', 'Invite 1 friend'],
+  inv3: ['👥', 'Invite 3 friends'],
+};
+const isBnTask = (id) => Object.prototype.hasOwnProperty.call(BN_TASKS, id);
+const okGold = (v) => Number.isInteger(v) && v >= 1 && v <= game.BONUS_MAX;
+
+// read the saved bonus settings, let the caller change them, save them
+async function bnSave(store, change) {
+  const c = await store.getCfg();
+  const b = c.bonus && typeof c.bonus === 'object' ? JSON.parse(JSON.stringify(c.bonus)) : {};
+  if (!b.tasks || typeof b.tasks !== 'object') b.tasks = {};
+  change(b);
+  await store.setCfg({ bonus: b });
+  return b;
+}
+async function bonusMenu(store, cfg) {
+  const S = await settings(store, cfg);
+  const days = game.dailyTable(S.bonus);
+  let text = '🎁 <b>Daily &amp; Bonus</b>\n\n📅 <b>Daily login</b> (7-day streak, gold)\n' + days.map((g, i) => `Day ${i + 1}: <b>${n0(g)}</b>`).join(' · ') + '\n\n📋 <b>Daily tasks</b> (shown on the Daily tab)\n';
+  const kb = [[{ text: '✏️ Change daily login rewards', callback_data: 'bn_lg' }]];
+  for (const id of Object.keys(game.TASKS)) {
+    const c = game.taskCfg(id, S.bonus);
+    text += `\n${c.on ? '🟢' : '⚪'} ${BN_TASKS[id][0]} ${BN_TASKS[id][1]} · <b>${n0(c.reward)}</b> gold${id === 'news' ? '\n      🔗 ' + esc(c.link || 'default link (site-config.js)') : ''}`;
+    kb.push([{ text: `${BN_TASKS[id][0]} ${BN_TASKS[id][1]} · ${n0(c.reward)}${c.on ? '' : ' (OFF)'}`, callback_data: 'bn_t_' + id }]);
+  }
+  text += '\n\n<i>Tap a task to change its reward, switch it ON/OFF or (news) change its link.</i>';
+  kb.push([{ text: '➕ Add daily task', callback_data: 'tkn_daily' }, { text: '📅 Custom daily tasks', callback_data: 'a_tkl:daily:0' }]);
+  kb.push([{ text: '♻️ Reset all to default', callback_data: 'bn_rs' }]);
+  kb.push([{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]);
+  return { text, kb: { inline_keyboard: kb } };
+}
+async function bonusTask(store, cfg, id) {
+  const S = await settings(store, cfg);
+  const c = game.taskCfg(id, S.bonus);
+  const text = `${BN_TASKS[id][0]} <b>${BN_TASKS[id][1]}</b>\n\nStatus: <b>${c.on ? 'ON ✅' : 'OFF ⛔ (hidden from players)'}</b>\nReward: <b>${n0(c.reward)}</b> gold (default ${n0(game.TASKS[id].reward)})` + (id === 'news' ? `\nLink: ${esc(c.link || 'default link (site-config.js)')}` : '');
+  const kb = [
+    [{ text: '✏️ Change reward', callback_data: 'bn_r_' + id }],
+    [{ text: c.on ? '⛔ Turn OFF' : '✅ Turn ON', callback_data: 'bn_o_' + id }],
+    ...(id === 'news' ? [[{ text: '🔗 Change channel link', callback_data: 'bn_l_news' }]] : []),
+    [{ text: '◀️ Daily & Bonus', callback_data: 'a_bn' }],
+  ];
+  return { text, kb: { inline_keyboard: kb } };
+}
+// ---------- Ads Settings (admin changes the reward, daily limit and ON/OFF of every ad, and the popup ads) ----------
+// Saved in the database (botSettings.bonus.ads). Players see the change within ~15 seconds. Defaults live in lib-game.js (AD_TASKS).
+const AD_NAMES = {
+  adtask: ['🎯', 'Adsgram Sponsor Task'],
+  adsgram: ['🎬', 'Adsgram Video Ad'],
+  giga: ['📺', 'GigaPub Video Ad'],
+  adexium: ['📡', 'Adexium Video Ad'],
+  gigalink: ['🔗', 'Giga Pub Smart Link'],
+};
+const isAdId = (id) => Object.prototype.hasOwnProperty.call(AD_NAMES, id);
+async function adSave(store, change) {
+  const c = await store.getCfg();
+  const b = c.bonus && typeof c.bonus === 'object' ? JSON.parse(JSON.stringify(c.bonus)) : {};
+  if (!b.ads || typeof b.ads !== 'object') b.ads = {};
+  if (!b.ads.tasks || typeof b.ads.tasks !== 'object') b.ads.tasks = {};
+  if (!b.ads.int || typeof b.ads.int !== 'object') b.ads.int = {};
+  change(b.ads);
+  await store.setCfg({ bonus: b });
+  return b;
+}
+async function adsMenu(store, cfg) {
+  const S = await settings(store, cfg);
+  const C = game.adsCfg(S.bonus), U = game.adsUi(S.bonus);
+  let text = '📺 <b>Ads Settings</b>\n\n<b>Daily reward ads</b> (reward gold · times per day)\n';
+  const kb = [];
+  for (const id of Object.keys(AD_NAMES)) {
+    const c = C[id];
+    text += `${c.on ? '🟢' : '⚪'} ${AD_NAMES[id][0]} ${AD_NAMES[id][1]} · <b>${n0(c.reward)}</b> gold · <b>${c.max}</b>/day\n`;
+    kb.push([{ text: `${AD_NAMES[id][0]} ${AD_NAMES[id][1]} · ${n0(c.reward)} × ${c.max}${c.on ? '' : ' (OFF)'}`, callback_data: 'ad_t_' + id }]);
+  }
+  text += `\n<b>Popup ads</b> (no reward)\n${U.pond.on ? '🟢' : '⚪'} 🌊 Pond popup: first after <b>${U.pond.first}s</b>, then every <b>${U.pond.every}s</b>`;
+  kb.push([{ text: `🌊 Pond popup${U.pond.on ? '' : ' (OFF)'}`, callback_data: 'ad_ip' }]);
+  kb.push([{ text: '🌾 Free feed ads (feed shop)', callback_data: 'ad_fd' }]);
+  kb.push([{ text: '♻️ Reset all ads to default', callback_data: 'ad_rs' }]);
+  kb.push([{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]);
+  return { text, kb: { inline_keyboard: kb } };
+}
+async function adsTask(store, cfg, id) {
+  const S = await settings(store, cfg);
+  const c = game.adsCfg(S.bonus)[id], d = game.AD_TASKS[id];
+  const text = `${AD_NAMES[id][0]} <b>${AD_NAMES[id][1]}</b>\n\nStatus: <b>${c.on ? 'ON ✅' : 'OFF ⛔ (hidden from players)'}</b>\nReward: <b>${n0(c.reward)}</b> gold (default ${n0(d.reward)})\nDaily limit: <b>${c.max}</b> times (default ${d.max})`;
+  return { text, kb: { inline_keyboard: [
+    [{ text: '✏️ Change reward', callback_data: 'ad_r_' + id }, { text: '✏️ Change daily limit', callback_data: 'ad_m_' + id }],
+    [{ text: c.on ? '⛔ Turn OFF' : '✅ Turn ON', callback_data: 'ad_o_' + id }],
+    [{ text: '◀️ Ads Settings', callback_data: 'a_ad' }],
+  ] } };
+}
+async function adsPond(store, cfg) {
+  const S = await settings(store, cfg);
+  const U = game.adsUi(S.bonus).pond;
+  const text = `🌊 <b>Pond popup ad</b> (Adsgram interstitial)\n\nStatus: <b>${U.on ? 'ON ✅' : 'OFF ⛔'}</b>\nFirst ad after: <b>${U.first}</b> seconds on the Pond page (5 to 600)\nThen every: <b>${U.every}</b> seconds (15 to 3600)`;
+  return { text, kb: { inline_keyboard: [
+    [{ text: '✏️ First ad delay', callback_data: 'ad_pf' }, { text: '✏️ Repeat every', callback_data: 'ad_pe' }],
+    [{ text: U.on ? '⛔ Turn OFF' : '✅ Turn ON', callback_data: 'ad_po' }],
+    [{ text: '◀️ Ads Settings', callback_data: 'a_ad' }],
+  ] } };
+}
+// ----- Fish Limits: how many of each fish a player can own (the pond holds the sum of all limits) -----
+async function bonusSave(store, change) {
+  const c = await store.getCfg();
+  const b = c.bonus && typeof c.bonus === 'object' ? JSON.parse(JSON.stringify(c.bonus)) : {};
+  change(b);
+  await store.setCfg({ bonus: b });
+  return b;
+}
+
+// ---------- Promo codes (admin makes a code -> saved -> posted to the promo channel -> sent to every player) ----------
+const pUnit = (kind) => (kind === 'pond' ? '$POND' : 'gold');
+async function promoMenu(store, now) {
+  const c = await store.getCfg();
+  const pr = game.promoTable(c.bonus);
+  const t0 = now || Date.now();
+  const ids = Object.keys(pr).sort((a, b) => (pr[b].at || 0) - (pr[a].at || 0)).slice(0, 15);
+  let text = '🎟 <b>Promo Codes</b>\n\n';
+  text += ids.length
+    ? ids.map((k) => {
+        const g = game.promoGift(pr[k]);
+        const st = Number(pr[k].exp) > 0 && t0 > Number(pr[k].exp) ? ' · ⌛ expired' : '';
+        return `• <code>${esc(k)}</code> · <b>${n0(g.amt)}</b> ${pUnit(g.kind)} · used ${n0(pr[k].used || 0)}/${pr[k].max ? n0(pr[k].max) : '∞'}${st}`;
+      }).join('\n')
+    : 'No codes made here yet.';
+  text += '\n\n<i>New codes are made by the bot, posted in the promo channel and sent to all players automatically.</i>';
+  const kb = [[{ text: '➕ Make new promo codes', callback_data: 'pr_new' }]];
+  for (const k of ids) kb.push([{ text: '🗑 Delete ' + k, callback_data: 'pr_del_' + k }]);
+  kb.push([{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]);
+  return { text, kb: { inline_keyboard: kb } };
+}
+async function sendToAll(store, text, extra) {
+  let sent = 0, failed = 0, skip = 0;
+  for (;;) {
+    const ids2 = await store.userIds(200, skip);
+    if (!ids2.length) break;
+    skip += ids2.length;
+    for (const id of ids2) {
+      const r = await tg.send(id, text, extra);
+      if (r && r.ok) sent++; else failed++;
+      await new Promise((x) => setTimeout(x, 50));
+    }
+  }
+  return { sent, failed };
+}
+// posts the new codes in the promo channel, then sends them to all players in the background. Returns the channel result for the admin.
+async function announcePromo(ctx, adminChat, codes, kind, amt, max, hours) {
+  const { store, cfg } = ctx;
+  const text = `🐟 <b>POND MASTER</b> 🐟\n🎁 <b>Promo Codes</b>\n\n${codes.map((c) => `<code>${esc(c)}</code>`).join('\n')}\n\n` +
+    `${kind === 'pond' ? '🌊' : '💰'} <b>${n0(amt)} ${pUnit(kind)}</b> each\n⏰ Valid for <b>${hours} hours</b>\n👥 First <b>${n0(max)}</b> users only (per code)\n\n` +
+    `👉 Tap <b>Open Pond Master</b> below → <b>Profile</b> → <b>Promo</b> → paste a code (tap a code to copy it).\n⚡ Be fast, codes run out!`;
+  let ch = 'no channel set (PROMO_CHANNEL)';
+  if (cfg.promoChannel) {
+    const r = await tg.send(cfg.promoChannel, text, { reply_markup: { inline_keyboard: [[{ text: '🐟 Open Pond Master', url: cfg.botLink }]] } });
+    ch = r && r.ok ? `posted in ${esc(cfg.promoChannel)} ✅` : `❌ not posted (${esc(String((r && r.description) || 'error').slice(0, 90))}) - make the bot admin of ${esc(cfg.promoChannel)}`;
+  }
+  (async () => {
+    const r = await sendToAll(store, text, { reply_markup: { inline_keyboard: [[{ text: '🐟 Open Pond Master', web_app: { url: cfg.gameUrl } }]] } });
+    await tg.send(adminChat, `📢 Promo broadcast finished.\nSent: <b>${r.sent}</b> · Failed: <b>${r.failed}</b>`, { reply_markup: BACK });
+  })().catch((e) => console.error(JSON.stringify({ level: 'warn', msg: 'promo broadcast: ' + String(e && e.message).slice(0, 120) })));
+  return ch;
+}
+async function fishMenu(store, cfg) {
+  const S = await settings(store, cfg);
+  const L = game.fishLimits(S.bonus);
+  const total = Object.values(L).reduce((a, n) => a + n, 0);
+  let text = `🐟 <b>Fish Limits</b>\n\nHow many of each fish one player can own (0 to ${game.FISH_LIMIT_MAX}, default 2). 0 = nobody can buy it.\nPond capacity = all limits together: <b>${total}</b> fish.\n\n`;
+  const kb = [];
+  for (const id of Object.keys(game.FISH)) {
+    text += `• ${game.FISH[id].n}: <b>${L[id]}</b>\n`;
+    kb.push([{ text: `🐠 ${game.FISH[id].n} · max ${L[id]}`, callback_data: 'fl_' + id }]);
+  }
+  text += '\n<i>Players who already own more keep their fish; they just cannot buy more.</i>';
+  kb.push([{ text: '♻️ Reset all to 2', callback_data: 'fl_rs' }]);
+  kb.push([{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]);
+  return { text, kb: { inline_keyboard: kb } };
+}
+// ----- Free-feed ads (feed shop "Watch ad" button) -----
+const FD_IDS = () => Object.keys(game.FEED).filter((id) => game.FEED[id].ads > 0);
+async function feedAdsMenu(store, cfg) {
+  const S = await settings(store, cfg);
+  let text = '🌾 <b>Free feed ads</b>\n\nA player watches 1 ad and gets 1 free feed. Daily limit = how many free feeds per day.\n\n';
+  const kb = [];
+  for (const id of FD_IDS()) {
+    const c = game.feedAd(id, S.bonus);
+    text += `${c.on ? '🟢' : '⚪'} ${game.FEED[id].n} · <b>${c.on ? c.adMax : 0}</b>/day\n`;
+    kb.push([{ text: `${game.FEED[id].n} · ${c.on ? c.adMax + '/day' : 'OFF'}`, callback_data: 'ad_fd_' + id }]);
+  }
+  kb.push([{ text: '◀️ Ads Settings', callback_data: 'a_ad' }]);
+  return { text, kb: { inline_keyboard: kb } };
+}
+async function feedAdPage(store, cfg, id) {
+  const S = await settings(store, cfg);
+  const c = game.feedAd(id, S.bonus);
+  const text = `🌾 <b>${game.FEED[id].n}: free feed ads</b>\n\nStatus: <b>${c.on ? 'ON ✅' : 'OFF ⛔ (button hidden)'}</b>\nDaily limit: <b>${c.on ? c.adMax : c.defMax}</b> ads (default ${game.FEED[id].adMax})`;
+  return { text, kb: { inline_keyboard: [
+    [{ text: '✏️ Change daily limit', callback_data: 'ad_fm_' + id }],
+    [{ text: c.on ? '⛔ Turn OFF' : '✅ Turn ON', callback_data: 'ad_fo_' + id }],
+    [{ text: '◀️ Free feed ads', callback_data: 'ad_fd' }],
+  ] } };
+}
+const AD_BACK = (id) => cancelKb(id ? 'ad_t_' + id : 'a_ad');
+
+const BN_BACK = (id) => cancelKb(id ? 'bn_t_' + id : 'a_bn');
+
+// ---------- cards ----------
+async function wdCard(store, row, now) {
+  const u = (await store.get(row.uid)) || {};
+  const w = row.w;
+  const paid = await store.paidTotals(row.uid);
+  const badge = { pending: '🟡 Pending', paying: '⏳ Paying…', unclear: '⚠️ UNCLEAR', paid: '✅ Paid', rejected: '❌ Rejected' }[w.st] || w.st;
+  const text =
+    `💸 <b>Withdrawal</b> · ${badge}\n` +
+    `👤 <b>${nm(row)}</b> · ID <code>${row.uid}</code>${u.locked ? ' 🔒' : ''}${u.banned ? ' 🚫' : ''}\n` +
+    `🌊 <b>${n0(w.amt)} $POND</b> → <b>${ton4(w.ton)} Gram</b>\n` +
+    `📍 <code>${esc(w.addr)}</code>\n` +
+    `🕐 Asked: ${fmtBD(w.t)} (${ago(w.t, now)})\n` +
+    `📆 Joined: ${fmtBD(u.created)} · 👥 Friends: ${u.friends || 0}\n` +
+    `💰 Deposited: ${ton4(u.depTon)} Gram (${u.depN || 0}×)\n` +
+    `💸 Paid before: <b>${paid.n}</b>× · <b>${ton4(paid.ton)} Gram</b>` +
+    (w.err ? `\n⚠️ <i>${esc(w.err)}</i>` : '');
+  const id = `${row.uid}_${w.id}`;
+  const rows = [];
+  if (w.st === 'pending') {
+    rows.push([{ text: payout.enabled() ? '✅ Approve (auto-pay)' : '✅ Approve (I pay by hand)', callback_data: (payout.enabled() ? 'wd_ok_' : 'wd_man_') + id }]);
+    if (payout.enabled()) rows.push([{ text: '✋ Pay by hand', callback_data: 'wd_man_' + id }]);
+    rows.push([{ text: '❌ Reject (refund)', callback_data: 'wd_no_' + id }, { text: '⚠️ Wrong address', callback_data: 'wd_wa_' + id }]);
+    rows.push([{ text: '🚨 Scam', callback_data: 'sc_' + row.uid }, { text: '👤 User', callback_data: 'u_' + row.uid }]);
+  } else if (w.st === 'unclear') {
+    rows.push([{ text: '✋ Mark paid (I checked the wallet)', callback_data: 'wd_man_' + id }]);
+    rows.push([{ text: '❌ Reject (refund)', callback_data: 'wd_no_' + id }, { text: '👤 User', callback_data: 'u_' + row.uid }]);
+  } else if (w.st === 'paying') {
+    rows.push([{ text: '⚠️ It is stuck → mark UNCLEAR', callback_data: 'wd_unc_' + id }]);
+  }
+  rows.push([{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]);
+  return { text, kb: { inline_keyboard: rows } };
+}
+
+async function userPanel(store, uid, now) {
+  const u = await store.get(Number(uid));
+  if (!u) return { text: '❌ User not found.', kb: BACK };
+  const paid = await store.paidTotals(u._id);
+  const feeds = Object.keys(u.feed || {}).reduce((a, k) => a + (u.feed[k] || 0), 0);
+  const open = (u.wd || []).filter((w) => ['pending', 'paying', 'unclear'].includes(w.st));
+  const hist = (u.wd || []).slice(0, 5).map((w) => `${{ paid: '✅', rejected: '❌', pending: '🟡', paying: '⏳', unclear: '⚠️' }[w.st] || '•'} ${n0(w.amt)} $POND · ${fmtBD(w.t)}`).join('\n');
+  const text =
+    `👤 <b>${nm(u)}</b>\nID <code>${u._id}</code>\n\n` +
+    `Status: ${u.banned ? '🚫 <b>BANNED</b>' : u.locked ? '🔒 <b>LOCKED</b>' + (u.lockedReason ? ' (' + esc(u.lockedReason) + ')' : '') : '🟢 Active'}${u.scam ? ' · scam' : ''}\n` +
+    `📆 Joined: ${fmtBD(u.created)}\n👁 Last seen: ${u.seen ? ago(u.seen, now) : 'unknown'}\n\n` +
+    `🪙 Gold: <b>${n0(u.coins)}</b>\n🌊 $POND: <b>${n0(u.pnd)}</b> (≈ ${ton4(u.pnd / game.POND_PER_TON)} Gram)\n` +
+    `🐟 Fish: ${(u.fishes || []).length}/${game.MAX_FISH} · 🌾 Feed in stock: ${feeds}\n` +
+    `👥 Friends invited: ${u.friends || 0}${u.ref ? ' · invited by <code>' + u.ref + '</code>' : ''}\n\n` +
+    `💰 Gold deposits: ${ton4(u.depTon)} Gram (${u.depN || 0}×) → ${n0(u.depGold)} gold\n` +
+    `💸 Withdrawn (paid): <b>${paid.n}</b>× · <b>${ton4(paid.ton)} Gram</b>${open.length ? '\n⏳ Open requests: ' + open.length : ''}` +
+    (hist ? '\n\n<b>Last withdrawals</b>\n' + hist : '');
+  const id = u._id;
+  const rows = [
+    [u.locked ? { text: '🔓 Unlock Account', callback_data: 'unlock_' + id } : { text: '🔒 Lock Account', callback_data: 'lock_' + id }],
+    [u.banned ? { text: '✅ Unban', callback_data: 'unban_' + id } : { text: '🚫 Ban', callback_data: 'ban_' + id }, { text: '🚨 Scam', callback_data: 'sc_' + id }],
+    [{ text: '🪙 Gold ±', callback_data: 'give_g_' + id }, { text: '🌊 $POND ±', callback_data: 'give_p_' + id }],
+    ...open.map((w) => [{ text: `💸 Open: ${n0(w.amt)} $POND (${w.st})`, callback_data: `wd_view_${id}_${w.id}` }]),
+    [{ text: '🔄 Refresh', callback_data: 'u_' + id }],
+    [{ text: '◀️ Back to Menu', callback_data: 'a_menu' }],
+  ];
+  return { text, kb: { inline_keyboard: rows } };
+}
+
+async function dashboard(store, now) {
+  const s = await store.stats(now);
+  const pc = await store.countWd('pending');
+  return (
+    `📊 <b>Dashboard</b>\n\n` +
+    `👥 Players: <b>${n0(s.players)}</b> · 🆕 24h: <b>${s.new24}</b> · 🟢 active 24h: <b>${s.active24}</b>\n` +
+    `🔒 Locked: <b>${s.locked}</b> · 🚫 Banned: <b>${s.banned}</b>\n\n` +
+    `💰 <b>Gold deposits</b>: ${s.depN}× · <b>${ton4(s.depTon)} Gram</b> → ${n0(s.depGold)} gold\n` +
+    `🪙 Gold held by players: ${n0(s.gold)} (≈ $${(s.gold / 10000).toFixed(2)})\n\n` +
+    `🌊 $POND held by players: <b>${n0(s.pond)}</b> (≈ ${ton4(s.pond / game.POND_PER_TON)} Gram)\n` +
+    `⏳ Waiting withdrawals: <b>${pc}</b> pending · ${s.wdPending} open in total · ${n0(s.wdPendingPond)} $POND\n` +
+    `✅ Paid out: <b>${s.wdPaid}</b>× · <b>${ton4(s.wdPaidTon)} Gram</b>\n\n` +
+    `<i>Money in: ${ton4(s.depTon)} Gram · out: ${ton4(s.wdPaidTon)} Gram · net ${ton4(s.depTon - s.wdPaidTon)} Gram</i>`
+  );
+}
+
+function pager(key, page, hasMore, extra) {
+  const nav = [];
+  if (page > 0) nav.push({ text: '◀️ Prev', callback_data: `${key}${page - 1}` });
+  if (hasMore) nav.push({ text: 'Next ▶️', callback_data: `${key}${page + 1}` });
+  return { inline_keyboard: [...(nav.length ? [nav] : []), ...(extra || []), [{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]] };
+}
+
+// ---------- withdraw actions ----------
+async function userMsgPaid(w, tx) {
+  await tell(w.uid, `✅ <b>Withdrawal sent!</b>\n\n🌊 ${n0(w.amt)} $POND → <b>${ton4(w.ton)} Gram</b>\n📍 <code>${esc(w.addr)}</code>${tx ? `\n🔗 <a href="https://tonviewer.com/transaction/${esc(tx)}">View transaction</a>` : ''}`);
+}
+
+async function postProof(ctx, row, tx) {
+  const ch = ctx.cfg.proofChannel;
+  if (!ch) return;
+  const link = tx ? 'https://tonviewer.com/transaction/' + tx : 'https://tonviewer.com/' + encodeURIComponent(row.w.addr);
+  await tg
+    .send(ch, `🎉 <b>New payout paid</b> 🎉\n\n👤 <b>${esc(row.name || 'Player')}</b>\n🌊 ${n0(row.w.amt)} $POND → <b>${ton4(row.w.ton)} Gram</b>\n💳 <code>${esc(row.w.addr)}</code>\n🔗 <a href="${esc(link)}">View Transaction</a>`)
+    .catch(() => {});
+}
+
+async function approveAuto(ctx, uid, wid, now) {
+  const { store } = ctx;
+  const cap = payout.dailyMaxTon();
+  // 1. take the withdrawal (pending -> paying): nobody else can pay it now
+  const taken = await mutate(
+    store,
+    uid,
+    (d) => {
+      if (d.banned) throw new game.GameError('banned', 'This user is BANNED - nothing was paid. Reject or Scam.');
+      const w = game.findWd(d, wid);
+      if (w && cap && (w.ton || 0) > 0) { /* cap is checked below, before the money moves */ }
+      game.wdStartPay(d, wid, now);
+      return JSON.parse(JSON.stringify(game.findWd(d, wid)));
+    },
+    now
+  );
+  const w = taken.result;
+  const back = async (err, safe) => {
+    await mutate(store, uid, (d) => (safe ? game.wdBack(d, wid, err) : game.wdUnclear(d, wid, err)), now).catch(() => {});
+  };
+  if (cap) {
+    const used = await store.paidSince(now - 86400000, 'auto');
+    if (used + w.ton > cap) {
+      await back('Daily auto-pay cap (' + cap + ' Gram) reached. Pay by hand or raise TON_PAYOUT_DAILY_MAX_TON.', true);
+      return { ok: false, text: `⛔ Daily auto-pay cap reached (${ton4(used)} of ${cap} Gram paid in 24h). Pay by hand or raise the cap.` };
+    }
+  }
+  // 2. send the money
+  let r;
+  try {
+    r = await payout.sendTon({ toAddress: w.addr, amountTon: w.ton, comment: 'Pond Master withdrawal ' + wid });
+  } catch (e) {
+    const safe = e.safeToRetry !== false;
+    await back(e.message, safe);
+    return { ok: false, text: (safe ? '❌ <b>Payment NOT sent</b> (safe to retry)\n\n' : '⚠️ <b>Payment status UNKNOWN</b> - do NOT retry. Check the payout wallet.\n\n') + esc(e.message) };
+  }
+  if (!r.confirmed) {
+    await back('Sent to the network (seqno ' + r.seqno + ') but not seen yet. Check the payout wallet.', false);
+    return { ok: false, text: '⚠️ <b>Sent, but not confirmed yet.</b> Check the payout wallet in a minute, then tap "Mark paid" or "Reject".' };
+  }
+  // 3. done
+  await mutate(store, uid, (d) => game.wdPaid(d, wid, { by: 'auto', tx: r.txHash }, now), now);
+  await userMsgPaid({ uid, ...w }, r.txHash);
+  await postProof(ctx, { uid, name: (await store.get(uid)).name, w }, r.txHash);
+  return { ok: true, text: `✅ <b>Paid ${ton4(w.ton)} Gram automatically.</b>\n🔗 <a href="https://tonviewer.com/transaction/${r.txHash}">View transaction</a>` };
+}
+
+// ---------- the update handler ----------
+// the admin sent a photo for a task logo: keep the biggest copy that is still small (<= 30 KB) as data: text in the task
+const LOGO_PHOTO_MAX = 30000;
+async function saveLogoPhoto(store, s, from, chatId, photos) {
+  const back = { inline_keyboard: [[{ text: '◀️ Tasks', callback_data: 'a_tkl:' + s.cat + ':0' }]] };
+  const sorted = photos.filter((p) => p && p.file_id).sort((a, b) => (a.width || 0) - (b.width || 0));
+  if (!sorted.length) return;
+  const small = sorted.filter((p) => !p.file_size || p.file_size <= LOGO_PHOTO_MAX);
+  const pick = small.length ? small[small.length - 1] : sorted[0];
+  const f = await tg.downloadFile(pick.file_id, LOGO_PHOTO_MAX * 2);
+  if (!f) return tg.send(chatId, '❌ Could not get the photo from Telegram. Try again, or tap Cancel.', { reply_markup: cancelKb('a_tkl:' + s.cat + ':0') });
+  const logo = tasks.cleanLogo('data:' + f.mime + ';base64,' + f.buf.toString('base64'));
+  if (!logo) return tg.send(chatId, '❌ That picture is too big. Send a smaller photo, or a picture link.', { reply_markup: cancelKb('a_tkl:' + s.cat + ':0') });
+  state.delete(from);
+  await store.taskSet(s.id, { logo });
+  return tg.send(chatId, '✅ Logo saved. Players see it on the Tasks page.', { reply_markup: back });
+}
+
+async function handleUpdate(update, ctx) {
+  const { store, cfg } = ctx;
+  const now = ctx.now ? ctx.now() : Date.now();
+  const isAdmin = (id) => cfg.adminIds.includes(String(id));
+
+  // ===== button taps =====
+  if (update.callback_query) {
+    const cb = update.callback_query;
+    const from = String(cb.from.id);
+    const chatId = cb.message.chat.id;
+    const msgId = cb.message.message_id;
+    const data = String(cb.data || '');
+    await tg.answer(cb.id);
+    if (!isAdmin(from)) return;
+    const ed = (text, kb) => tg.edit(chatId, msgId, text, { reply_markup: kb || BACK });
+    const sn = (text, kb) => tg.send(chatId, text, { reply_markup: kb || BACK });
+    const ids = (prefix) => data.slice(prefix.length).split('_'); // [uid, wid]
+
+    if (data === 'a_menu') { state.delete(from); return ed(TITLE + '\n\nSelect an option:', MENU); }
+    if (data === 'a_stats') { await ed('📊 Loading…'); return ed(await dashboard(store, now), { inline_keyboard: [[{ text: '🔄 Refresh', callback_data: 'a_stats' }], [{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]] }); }
+
+    // --- withdrawals list: one card per message ---
+    if (data.startsWith('a_wd:')) {
+      const page = Number(data.slice(5)) || 0;
+      const PER = 5;
+      const rows = await store.listWd('pending', PER + 1, page * PER);
+      const more = rows.length > PER;
+      const bad = (await store.countWd('unclear')) + (await store.countWd('paying'));
+      if (!rows.length) return ed('💸 <b>No pending withdrawals.</b>' + (bad ? `\n\n⚠️ ${bad} need your attention (unclear / stuck).` : ''), { inline_keyboard: [...(bad ? [[{ text: `⚠️ Unclear / stuck (${bad})`, callback_data: 'a_wdx' }]] : []), [{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]] });
+      await ed(`💸 <b>Pending withdrawals</b> (page ${page + 1})${bad ? `\n⚠️ ${bad} unclear / stuck: tap below` : ''}`, pager('a_wd:', page, more, bad ? [[{ text: `⚠️ Unclear / stuck (${bad})`, callback_data: 'a_wdx' }]] : []));
+      for (const r of rows.slice(0, PER)) { const c = await wdCard(store, r, now); await sn(c.text, c.kb); }
+      return;
+    }
+    if (data === 'a_wdx') {
+      const rows = [...(await store.listWd('unclear', 10, 0)), ...(await store.listWd('paying', 10, 0))];
+      if (!rows.length) return ed('✅ Nothing unclear or stuck.');
+      await ed(`⚠️ <b>${rows.length} withdrawal(s) need a look</b>`, BACK);
+      for (const r of rows) { const c = await wdCard(store, r, now); await sn(c.text, c.kb); }
+      return;
+    }
+    if (data.startsWith('wd_view_')) {
+      const [uid, wid] = ids('wd_view_');
+      const u = await store.get(Number(uid));
+      const w = u && game.findWd(u, wid);
+      if (!w) return ed('❌ Withdrawal not found.');
+      const c = await wdCard(store, { uid: u._id, name: u.name, username: u.username, w }, now);
+      return ed(c.text, c.kb);
+    }
+    if (data.startsWith('wd_ok_')) { // auto-pay
+      const [uid, wid] = ids('wd_ok_');
+      await ed('⏳ Sending the payment… (up to 20 seconds)');
+      let r;
+      try { r = await approveAuto(ctx, Number(uid), wid, now); } catch (e) { r = { ok: false, text: '❌ ' + esc(e.message) }; }
+      return ed(r.text, { inline_keyboard: [...(r.ok ? [] : [[{ text: '🔁 Open the card again', callback_data: `wd_view_${uid}_${wid}` }]]), [{ text: '👤 User', callback_data: 'u_' + uid }], [{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]] });
+    }
+    if (data.startsWith('wd_man_')) { // confirm screen for paying by hand
+      const [uid, wid] = ids('wd_man_');
+      const u = await store.get(Number(uid));
+      const w = u && game.findWd(u, wid);
+      if (!w) return ed('❌ Withdrawal not found.');
+      return ed(`✋ <b>Manual payment</b>\n\nSend <b>${ton4(w.ton)} Gram</b> to:\n<code>${esc(w.addr)}</code>\n\n<a href="https://app.tonkeeper.com/transfer/${encodeURIComponent(w.addr)}?amount=${Math.round(w.ton * 1e9)}">Open in Tonkeeper</a>\n\nDid you send it?`, {
+        inline_keyboard: [[{ text: '✅ Yes, I sent it', callback_data: `wd_mok_${uid}_${wid}` }], [{ text: '◀ Back', callback_data: `wd_view_${uid}_${wid}` }]],
+      });
+    }
+    if (data.startsWith('wd_mok_')) {
+      const [uid, wid] = ids('wd_mok_');
+      try {
+        const { doc } = await mutate(store, Number(uid), (d) => { game.wdPaid(d, wid, { by: 'manual' }, now); return ''; }, now);
+        const w = game.findWd(doc, wid);
+        await userMsgPaid({ uid: Number(uid), ...w }, null);
+        await postProof(ctx, { uid: Number(uid), name: doc.name, w }, null);
+        return ed(`✅ Marked as paid: ${n0(w.amt)} $POND (${ton4(w.ton)} Gram). The player was told.`, { inline_keyboard: [[{ text: '💸 More withdrawals', callback_data: 'a_wd:0' }], [{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]] });
+      } catch (e) { return ed('❌ ' + esc(e.message)); }
+    }
+    if (data.startsWith('wd_no_') || data.startsWith('wd_wa_')) {
+      const wrong = data.startsWith('wd_wa_');
+      const [uid, wid] = ids(wrong ? 'wd_wa_' : 'wd_no_');
+      try {
+        const { doc } = await mutate(store, Number(uid), (d) => { game.wdReject(d, wid, true, wrong ? 'wrong address' : 'rejected', now); return ''; }, now);
+        const w = game.findWd(doc, wid);
+        await tell(Number(uid), wrong
+          ? `⚠️ <b>Withdrawal rejected: wrong wallet address.</b>\n\nYour ${n0(w.amt)} $POND were returned. Please withdraw again with a correct Gram address.`
+          : `❌ <b>Withdrawal rejected.</b>\n\nYour ${n0(w.amt)} $POND were returned to your balance.`);
+        return ed(`❌ Rejected and refunded ${n0(w.amt)} $POND to the player.`, { inline_keyboard: [[{ text: '💸 More withdrawals', callback_data: 'a_wd:0' }], [{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]] });
+      } catch (e) { return ed('❌ ' + esc(e.message)); }
+    }
+    if (data.startsWith('wd_unc_')) {
+      const [uid, wid] = ids('wd_unc_');
+      try { await mutate(store, Number(uid), (d) => { game.wdUnclear(d, wid, 'Stuck while paying (marked by admin)'); return ''; }, now); } catch (e) { return ed('❌ ' + esc(e.message)); }
+      return ed('⚠️ Marked UNCLEAR. Check the payout wallet, then use "Mark paid" or "Reject".', { inline_keyboard: [[{ text: '⚠️ Unclear list', callback_data: 'a_wdx' }], [{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]] });
+    }
+
+    // --- users ---
+    if (data === 'a_user') { state.set(from, { step: 'user' }); return ed('👤 Send the <b>Telegram ID</b> or <b>@username</b> of the player:', cancelKb()); }
+    if (data.startsWith('u_')) { const p = await userPanel(store, data.slice(2), now); return ed(p.text, p.kb); }
+    if (data.startsWith('lock_') || data.startsWith('unlock_')) {
+      const on = data.startsWith('lock_');
+      const uid = Number(data.slice(on ? 5 : 7));
+      try {
+        await mutate(store, uid, (d) => { game.setLock(d, on, 'admin', now); return ''; }, now);
+        tell(uid, on ? '🔒 <b>Your account is under review.</b>\nWithdrawals and earning are paused. Contact support.' : '🔓 <b>Your account was unlocked.</b> You can play and withdraw again.');
+      } catch (e) { return ed('❌ ' + esc(e.message)); }
+      const p = await userPanel(store, uid, now);
+      return ed((on ? '🔒 Account locked.\n\n' : '🔓 Account unlocked.\n\n') + p.text, p.kb);
+    }
+    if (data.startsWith('ban_') || data.startsWith('unban_')) {
+      const on = data.startsWith('ban_');
+      const uid = Number(data.slice(on ? 4 : 6));
+      let n = 0;
+      try { n = (await mutate(store, uid, (d) => game.setBan(d, on, now), now)).result; } catch (e) { return ed('❌ ' + esc(e.message)); }
+      const p = await userPanel(store, uid, now);
+      return ed((on ? `🚫 Banned.${n ? ' ' + n + ' pending withdrawal(s) rejected + refunded.' : ''}\n\n` : '✅ Unbanned.\n\n') + p.text, p.kb);
+    }
+    if (data.startsWith('sc_')) {
+      const uid = data.slice(3);
+      return ed(`🚨 <b>SCAM action</b> on <code>${uid}</code>\n\n• all open withdrawals rejected WITHOUT refund\n• gold and $POND taken (set to 0)\n• banned for ever\n\nSure?`, { inline_keyboard: [[{ text: '✅ Yes, do it', callback_data: 'scgo_' + uid }], [{ text: '◀️ Cancel', callback_data: 'u_' + uid }]] });
+    }
+    if (data.startsWith('scgo_')) {
+      const uid = Number(data.slice(5));
+      try {
+        const { result } = await mutate(store, uid, (d) => game.scamPlayer(d, now), now);
+        return ed(`🚨 <b>Done</b>\n\nUser <code>${uid}</code> banned for ever.\nTaken: ${n0(result.seized.coins)} gold, ${n0(result.seized.pnd)} $POND\nWithdrawals rejected (no refund): ${result.rejected}`, { inline_keyboard: [[{ text: '👤 User', callback_data: 'u_' + uid }], [{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]] });
+      } catch (e) { return ed('❌ ' + esc(e.message)); }
+    }
+    if (data.startsWith('give_g_') || data.startsWith('give_p_')) {
+      const cur = data.startsWith('give_g_') ? 'gold' : 'pond';
+      const uid = Number(data.slice(7));
+      state.set(from, { step: 'give', uid, cur });
+      return ed(`${cur === 'gold' ? '🪙' : '🌊'} How much <b>${cur === 'gold' ? 'gold' : '$POND'}</b> to give to <code>${uid}</code>?\n(a negative number takes it away)`, cancelKb('u_' + uid));
+    }
+    if (data.startsWith('a_lk:')) { // locked / banned lists
+      const [, kind, pg] = data.split(':');
+      const page = Number(pg) || 0, PER = 8;
+      const list = await store.listUsers(kind, PER + 1, page * PER);
+      const total = await store.countUsers(kind);
+      const title = kind === 'locked' ? '🔒 <b>Locked users</b>' : '🚫 <b>Banned users</b>';
+      if (!list.length) return ed(title + '\n\nNobody.', BACK);
+      const kb = pager(`a_lk:${kind}:`, page, list.length > PER, list.slice(0, PER).map((x) => [{ text: `${kind === 'locked' ? '🔒' : '🚫'} ${x.name || 'Player'} (@${x.username || 'n/a'}) · ${x._id}`, callback_data: 'u_' + x._id }]));
+      return ed(`${title} · ${total}`, kb);
+    }
+
+    // --- settings ---
+    if (data === 'a_cfg' || data === 'cfg_wd') {
+      if (data === 'cfg_wd') await store.setCfg({ withdrawOn: (await settings(store, cfg)).withdrawOn ? false : true });
+      const S = await settings(store, cfg);
+      return ed(`⚙️ <b>Settings</b>\n\n💸 Withdrawals: <b>${S.withdrawOn ? 'ON ✅' : 'OFF ⛔'}</b>\n\n🌊 100,000 $POND = 1 Gram · minimum withdraw ${n0(game.MIN_WITHDRAW)} $POND (change in lib-game.js)\n🤖 Auto-pay: <b>${payout.enabled() ? 'ON' : 'OFF'}</b>`, {
+        inline_keyboard: [
+          [{ text: S.withdrawOn ? '⛔ Pause withdrawals' : '✅ Resume withdrawals', callback_data: 'cfg_wd' }],
+          [{ text: '◀️ Back to Menu', callback_data: 'a_menu' }],
+        ],
+      });
+    }
+
+    // --- payout wallet ---
+    if (data === 'a_payout') {
+      if (!payout.enabled()) return ed('💳 <b>Payout wallet</b>\n\nAuto-pay is OFF. You pay by hand and tap "I sent it".\n\nTo turn it on set on Render: <code>TON_PAYOUT_ENABLED=1</code> and <code>TON_PAYOUT_MNEMONIC</code> (24 words).');
+      await ed('💳 Checking the wallet…');
+      try {
+        const i = await payout.walletInfo();
+        return ed(`💳 <b>Payout wallet</b> (${i.version})\n\n<code>${esc(i.address)}</code>\n💎 Balance: <b>${i.ton.toFixed(3)} Gram</b>\n🔒 Max per payout: ${payout.maxTon()} Gram${payout.dailyMaxTon() ? ' · per 24h: ' + payout.dailyMaxTon() + ' Gram' : ''}\n\n<i>Make sure this is the wallet you expect.</i>`, { inline_keyboard: [[{ text: '🔄 Refresh', callback_data: 'a_payout' }], [{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]] });
+      } catch (e) { return ed('❌ ' + esc(e.message)); }
+    }
+
+    // --- tasks ---
+    if (data === 'a_tk') { state.delete(from); const m = await tasksMenu(store); return ed(m.text, m.kb); }
+    if (data.startsWith('a_tkl:')) {
+      const [, cat, pg] = data.split(':');
+      if (!tasks.CATS.includes(cat)) return;
+      const l = await tasksList(store, cat, Math.max(0, Number(pg) || 0));
+      return ed(l.text, l.kb);
+    }
+    if (data.startsWith('tkn_')) {
+      const cat = data.slice(4);
+      if (!tasks.CATS.includes(cat)) return;
+      state.set(from, { step: 'tknew', cat });
+      return ed(`${CAT_UI[cat][0]} <b>New ${CAT_UI[cat][1]} task</b> (${TK_HELP[cat]})\n\nSend ONE message, one value per line:\n\n<code>Title\nLink (https://...) or @channel\nReward in gold\nMax completions (0 = no limit)\nWait seconds (optional)\ndaily or once (optional)</code>\n\nExample:\n<code>Join our channel\n@mychannel\n50\n0</code>\n\n• A <b>@channel</b> / t.me link is checked by Telegram itself (the bot must be admin there).\n• Any other link is a \"open and wait\" task.`, cancelKb('a_tk'));
+    }
+    if (data.startsWith('tkl_')) { // add / change / remove the logo of a task
+      const t = await store.taskGet(data.slice(4));
+      if (!t) return ed('Task not found.', { inline_keyboard: [[{ text: '◀️ Tasks', callback_data: 'a_tk' }]] });
+      state.set(from, { step: 'tklogo', id: t._id, cat: t.cat });
+      return ed(`🖼 <b>Logo for:</b> ${esc(t.title)}\n\nSend ONE of these:\n• a <b>photo</b> (send it as a normal Photo, not as a File) - a square picture works best\n• a picture <b>link</b> that starts with https://\n• the word <code>remove</code> to delete the logo\n\n<i>Without a logo the task shows the normal icon.</i>`, cancelKb('a_tkl:' + t.cat + ':0'));
+    }
+    if (data.startsWith('tkt_') || data.startsWith('tkx_')) {
+      const t = await store.taskGet(data.slice(4));
+      if (!t) return ed('Task not found.', { inline_keyboard: [[{ text: '◀️ Tasks', callback_data: 'a_tk' }]] });
+      if (data.startsWith('tkx_')) await store.taskDelete(t._id);
+      else await store.taskSet(t._id, t.on ? { on: false } : { on: true });
+      const l = await tasksList(store, t.cat, 0);
+      return ed(l.text, l.kb);
+    }
+
+    // --- daily & bonus ---
+    if (data === 'a_bn') { state.delete(from); const m = await bonusMenu(store, cfg); return ed(m.text, m.kb); }
+    if (data.startsWith('bn_t_')) {
+      const id = data.slice(5);
+      if (!isBnTask(id)) return;
+      state.delete(from);
+      const m = await bonusTask(store, cfg, id);
+      return ed(m.text, m.kb);
+    }
+    if (data === 'bn_lg') {
+      const S = await settings(store, cfg);
+      state.set(from, { step: 'bn_login' });
+      return ed(`📅 <b>Daily login rewards</b>\n\nNow: <code>${game.dailyTable(S.bonus).join(' ')}</code>\n\nSend <b>7 numbers</b> (Day 1 to Day 7, gold), separated by spaces:\n<code>10 20 30 40 50 75 100</code>`, cancelKb('a_bn'));
+    }
+    if (data.startsWith('bn_r_')) {
+      const id = data.slice(5);
+      if (!isBnTask(id)) return;
+      state.set(from, { step: 'bn_rew', id });
+      return ed(`✏️ <b>${BN_TASKS[id][1]}</b>\n\nSend the new reward in gold (1 to ${n0(game.BONUS_MAX)}):`, BN_BACK(id));
+    }
+    if (data.startsWith('bn_o_')) {
+      const id = data.slice(5);
+      if (!isBnTask(id)) return;
+      const on = game.taskCfg(id, (await settings(store, cfg)).bonus).on;
+      await bnSave(store, (b) => { b.tasks[id] = { ...(b.tasks[id] || {}), on: !on }; });
+      const m = await bonusTask(store, cfg, id);
+      return ed(m.text, m.kb);
+    }
+    if (data === 'bn_l_news') {
+      state.set(from, { step: 'bn_link' });
+      return ed('🔗 <b>News channel link</b>\n\nSend the channel link the \"Go\" button opens:\n<code>@mychannel</code> or <code>https://t.me/mychannel</code>\n\nSend <code>default</code> to use the link from site-config.js.', BN_BACK('news'));
+    }
+    if (data === 'bn_rs') return ed('♻️ <b>Reset all daily-login and daily-task rewards to the defaults?</b>\n\nThe ON/OFF switches and the news link are reset too. Custom tasks are not touched.', { inline_keyboard: [[{ text: '✅ Yes, reset', callback_data: 'bn_rsgo' }], [{ text: '◀️ Cancel', callback_data: 'a_bn' }]] });
+    if (data === 'bn_rsgo') { await store.setCfg({ bonus: {} }); const m = await bonusMenu(store, cfg); return ed('✅ Reset to defaults.\n\n' + m.text, m.kb); }
+    // --- fish limits ---
+    if (data === 'a_fl') { state.delete(from); const m = await fishMenu(store, cfg); return ed(m.text, m.kb); }
+    if (data === 'fl_rs') { await bonusSave(store, (b) => { delete b.fish; }); const m = await fishMenu(store, cfg); return ed('✅ All limits are 2 again.\n\n' + m.text, m.kb); }
+    if (data.startsWith('fl_')) {
+      const id = data.slice(3);
+      if (!Object.prototype.hasOwnProperty.call(game.FISH, id)) return;
+      state.set(from, { step: 'fl_set', id });
+      return ed(`🐠 <b>${game.FISH[id].n}</b>\n\nSend how many a player can own (0 to ${game.FISH_LIMIT_MAX}):`, cancelKb('a_fl'));
+    }
+    // --- free feed ads ---
+    if (data === 'ad_fd') { state.delete(from); const m = await feedAdsMenu(store, cfg); return ed(m.text, m.kb); }
+    if (data.startsWith('ad_fd_')) {
+      const id = data.slice(6);
+      if (!FD_IDS().includes(id)) return;
+      state.delete(from);
+      const m = await feedAdPage(store, cfg, id);
+      return ed(m.text, m.kb);
+    }
+    if (data.startsWith('ad_fm_')) {
+      const id = data.slice(6);
+      if (!FD_IDS().includes(id)) return;
+      state.set(from, { step: 'ad_fmax', id });
+      return ed(`✏️ <b>${game.FEED[id].n}</b>\n\nSend how many free feeds a player can get from ads per day (1 to ${game.AD_MAX_LIMIT}):`, cancelKb('ad_fd_' + id));
+    }
+    if (data.startsWith('ad_fo_')) {
+      const id = data.slice(6);
+      if (!FD_IDS().includes(id)) return;
+      const on = game.feedAd(id, (await settings(store, cfg)).bonus).on;
+      await bonusSave(store, (b) => { if (!b.feedAds || typeof b.feedAds !== 'object') b.feedAds = {}; b.feedAds[id] = { ...(b.feedAds[id] || {}), on: !on }; });
+      const m = await feedAdPage(store, cfg, id);
+      return ed(m.text, m.kb);
+    }
+    // --- ads settings ---
+    if (data === 'a_ad') { state.delete(from); const m = await adsMenu(store, cfg); return ed(m.text, m.kb); }
+    if (data.startsWith('ad_t_')) {
+      const id = data.slice(5);
+      if (!isAdId(id)) return;
+      state.delete(from);
+      const m = await adsTask(store, cfg, id);
+      return ed(m.text, m.kb);
+    }
+    if (data.startsWith('ad_r_') || data.startsWith('ad_m_')) {
+      const id = data.slice(5);
+      if (!isAdId(id)) return;
+      const isRew = data.startsWith('ad_r_');
+      state.set(from, { step: isRew ? 'ad_rew' : 'ad_max', id });
+      return ed(isRew ? `✏️ <b>${AD_NAMES[id][1]}</b>\n\nSend the new reward in gold (1 to 100000):` : `✏️ <b>${AD_NAMES[id][1]}</b>\n\nSend how many times a player can watch it per day (1 to ${game.AD_MAX_LIMIT}):`, AD_BACK(id));
+    }
+    if (data.startsWith('ad_o_')) {
+      const id = data.slice(5);
+      if (!isAdId(id)) return;
+      const on = game.adsCfg((await settings(store, cfg)).bonus)[id].on;
+      await adSave(store, (a) => { a.tasks[id] = { ...(a.tasks[id] || {}), on: !on }; });
+      const m = await adsTask(store, cfg, id);
+      return ed(m.text, m.kb);
+    }
+    if (data === 'ad_ip') { state.delete(from); const m = await adsPond(store, cfg); return ed(m.text, m.kb); }
+    if (data === 'ad_po') {
+      const on = game.adsUi((await settings(store, cfg)).bonus).pond.on;
+      await adSave(store, (a) => { a.int.pond = { ...(a.int.pond || {}), on: !on }; });
+      const m = await adsPond(store, cfg);
+      return ed(m.text, m.kb);
+    }
+    if (data === 'ad_pf' || data === 'ad_pe') {
+      const first = data === 'ad_pf';
+      state.set(from, { step: first ? 'ad_first' : 'ad_every' });
+      return ed(first ? '✏️ <b>Pond popup: first ad</b>\n\nSend the seconds to wait on the Pond page before the first ad (5 to 600):' : '✏️ <b>Pond popup: repeat</b>\n\nSend the seconds between two ads (15 to 3600):', cancelKb('ad_ip'));
+    }
+    if (data === 'ad_rs') return ed('♻️ <b>Reset all ad rewards, limits, switches and popup timings to the defaults?</b>', { inline_keyboard: [[{ text: '✅ Yes, reset', callback_data: 'ad_rsgo' }], [{ text: '◀️ Cancel', callback_data: 'a_ad' }]] });
+    if (data === 'ad_rsgo') {
+      const c = await store.getCfg();
+      const b = c.bonus && typeof c.bonus === 'object' ? JSON.parse(JSON.stringify(c.bonus)) : {};
+      delete b.ads;
+      delete b.feedAds;
+      await store.setCfg({ bonus: b });
+      const m = await adsMenu(store, cfg);
+      return ed('✅ Reset to defaults.\n\n' + m.text, m.kb);
+    }
+    if (data.startsWith('tkr_')) { // change the reward of a custom task
+      const t = await store.taskGet(data.slice(4));
+      if (!t) return ed('Task not found.', { inline_keyboard: [[{ text: '◀️ Tasks', callback_data: 'a_tk' }]] });
+      state.set(from, { step: 'tkrew', id: t._id, cat: t.cat });
+      return ed(`✏️ <b>${esc(t.title)}</b>\n\nNow: <b>${n0(t.reward)}</b> gold\nSend the new reward in gold (1 to 100,000):`, cancelKb('a_tkl:' + t.cat + ':0'));
+    }
+
+    // --- database health ---
+    if (data === 'a_dbh' || data === 'dbh_fix') {
+      const kb = (r) => ({ inline_keyboard: [...(r && r.needFix ? [[{ text: '🔧 Fix indexes', callback_data: 'dbh_fix' }]] : []), [{ text: '🔄 Refresh', callback_data: 'a_dbh' }], [{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]] });
+      if (!store.db) return ed('🗄 Database health needs the real MongoDB.');
+      if (data === 'dbh_fix') {
+        await ed('🔧 Repairing indexes…');
+        const out = await dbh.repairIndexes(store);
+        return ed(`🔧 <b>Index repair</b>\n\n${out.join('\n')}\n\n<i>MongoDB deletes old data within a few minutes after this. Tap Refresh later.</i>`, kb(null));
+      }
+      await ed('🗄 Checking the database…');
+      const r = await dbh.healthReport(store, now);
+      return ed(r.text, kb(r));
+    }
+
+    // --- promo codes ---
+    if (data === 'a_pr') { state.delete(from); const m = await promoMenu(store, now); return ed(m.text, m.kb); }
+    if (data === 'pr_new') {
+      state.delete(from);
+      return ed('🎟 <b>Make new promo codes</b>\n\nWhat should the codes give?\n<i>One kind only: gold OR $POND, never both.</i>', { inline_keyboard: [[{ text: '🪙 Gold', callback_data: 'pr_t_gold' }, { text: '🌊 $POND', callback_data: 'pr_t_pond' }], [{ text: '◀️ Cancel', callback_data: 'a_pr' }]] });
+    }
+    if (data === 'pr_t_gold' || data === 'pr_t_pond') {
+      const kind = data === 'pr_t_pond' ? 'pond' : 'gold';
+      state.set(from, { step: 'pr_new', kind });
+      return ed(`🎟 <b>New ${kind === 'pond' ? '$POND' : 'gold'} codes</b>\n\nSend these lines:\n1️⃣ ${pUnit(kind)} each player gets\n2️⃣ how many players can use each code\n3️⃣ valid for how many hours (default 24)\n4️⃣ how many codes to make, 1 to 5 (default 2)\n\nExample:\n<code>${kind === 'pond' ? '300' : '500'}\n500\n24\n2</code>\n\nThe bot makes the numbers itself, posts them in the promo channel and sends them to all players.`, cancelKb('a_pr'));
+    }
+    if (data.startsWith('pr_del_')) {
+      const code = data.slice(7);
+      if (/^[A-Z0-9]{1,32}$/.test(code)) await bonusSave(store, (b) => { if (b.promos && typeof b.promos === 'object') delete b.promos[code]; });
+      const m = await promoMenu(store, now);
+      return ed('🗑 Deleted.\n\n' + m.text, m.kb);
+    }
+    // --- broadcast ---
+    if (data === 'a_bc') { state.set(from, { step: 'bc' }); return ed('📢 Type the <b>message</b> for all players (HTML allowed):', cancelKb()); }
+    if (data === 'bc_go') {
+      const s = state.get(from);
+      if (!s || s.step !== 'bc_ok') return ed('Nothing to send.');
+      state.delete(from);
+      await ed('📢 Sending…');
+      let sent = 0, failed = 0, skip = 0;
+      for (;;) {
+        const ids2 = await store.userIds(200, skip);
+        if (!ids2.length) break;
+        skip += ids2.length;
+        for (const id of ids2) { const r = await tg.send(id, `📢 <b>Pond Master</b>\n\n${s.text}`); if (r && r.ok) sent++; else failed++; await new Promise((x) => setTimeout(x, 50)); }
+      }
+      return sn(`✅ Done. Sent: <b>${sent}</b> · Failed: <b>${failed}</b>`, MENU);
+    }
+    return;
+  }
+
+  // ===== text messages =====
+  const msg = update.message;
+  if (!msg || !msg.from) return;
+  const from = String(msg.from.id);
+  const chatId = msg.chat.id;
+  if (!msg.text) { // the only non-text message we use: a photo for a task logo
+    const ls = isAdmin(from) ? state.get(from) : null;
+    if (ls && ls.step === 'tklogo' && Array.isArray(msg.photo) && msg.photo.length) return saveLogoPhoto(store, ls, from, chatId, msg.photo);
+    return;
+  }
+  const text = msg.text.trim();
+
+  if (text.startsWith('/start')) {
+    if (isAdmin(from)) { state.delete(from); return tg.send(chatId, TITLE + '\n\nWelcome back, Admin!', { reply_markup: MENU }); }
+    return tg.send(chatId, `🐟 <b>Welcome to Pond Master!</b>\n\nBuy fish, feed them and earn <b>$POND</b>.\n💸 Withdraw real Gram (100,000 $POND = 1 Gram)\n\n👇 Tap below to play!`, {
+      reply_markup: { inline_keyboard: [[{ text: '🚀 Play Pond Master', web_app: { url: cfg.gameUrl } }]] },
+    });
+  }
+  if (!isAdmin(from)) return;
+  const s = state.get(from);
+  if (!s) return tg.send(chatId, TITLE, { reply_markup: MENU });
+
+  if (s.step === 'tknew') {
+    const r = tasks.parseNewTask(s.cat, text);
+    if (r.error) return tg.send(chatId, '❌ ' + esc(r.error) + '\n\nTry again, or tap Cancel.', { reply_markup: cancelKb('a_tk') });
+    if (r.task.vt === 'api') {
+      const c = await tg.botIsAdmin(r.task.ch);
+      if (!c.ok) return tg.send(chatId, `❌ The bot is not an admin of ${esc(r.task.ch)} (${c.error}). Add it as admin, then send the message again.`, { reply_markup: cancelKb('a_tk') });
+    }
+    state.delete(from);
+    await store.taskInsert(r.task);
+    const t = r.task;
+    return tg.send(chatId, `✅ <b>Task added</b> to ${CAT_UI[t.cat][0]} ${CAT_UI[t.cat][1]}\n\n<b>${esc(t.title)}</b>\n${t.vt === 'api' ? esc(t.ch) + ' (join check)' : esc(t.link)}\n🪙 ${n0(t.reward)} gold · limit ${t.max || 'none'} · wait ${t.wait}s · ${t.rep}`, { reply_markup: { inline_keyboard: [[{ text: '🖼 Add logo', callback_data: 'tkl_' + t._id }], [{ text: '📋 Tasks', callback_data: 'a_tk' }], [{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]] } });
+  }
+  if (s.step === 'fl_set') {
+    const v = Number(text.replace(/[, ]/g, ''));
+    if (!(Number.isInteger(v) && v >= 0 && v <= game.FISH_LIMIT_MAX)) return tg.send(chatId, `❌ Send a whole number from 0 to ${game.FISH_LIMIT_MAX}, or tap Cancel.`, { reply_markup: cancelKb('a_fl') });
+    state.delete(from);
+    await bonusSave(store, (b) => { if (!b.fish || typeof b.fish !== 'object') b.fish = {}; if (!b.fish.limits || typeof b.fish.limits !== 'object') b.fish.limits = {}; b.fish.limits[s.id] = v; });
+    const m = await fishMenu(store, cfg);
+    return tg.send(chatId, '✅ Saved.\n\n' + m.text, { reply_markup: m.kb });
+  }
+  if (s.step === 'ad_fmax') {
+    const v = Number(text.replace(/[, ]/g, ''));
+    if (!game.okLimit(v)) return tg.send(chatId, `❌ Send a whole number from 1 to ${game.AD_MAX_LIMIT}, or tap Cancel.`, { reply_markup: cancelKb('ad_fd_' + s.id) });
+    state.delete(from);
+    await bonusSave(store, (b) => { if (!b.feedAds || typeof b.feedAds !== 'object') b.feedAds = {}; b.feedAds[s.id] = { ...(b.feedAds[s.id] || {}), max: v }; });
+    const m = await feedAdPage(store, cfg, s.id);
+    return tg.send(chatId, '✅ Saved.\n\n' + m.text, { reply_markup: m.kb });
+  }
+  if (s.step === 'ad_rew' || s.step === 'ad_max') {
+    const v = Number(text.replace(/[, ]/g, ''));
+    const rew = s.step === 'ad_rew';
+    if (rew ? !(Number.isInteger(v) && v >= 1 && v <= 100000) : !game.okLimit(v)) return tg.send(chatId, `❌ Send a whole number from 1 to ${rew ? '100,000' : game.AD_MAX_LIMIT}, or tap Cancel.`, { reply_markup: AD_BACK(s.id) });
+    state.delete(from);
+    await adSave(store, (a) => { a.tasks[s.id] = { ...(a.tasks[s.id] || {}), [rew ? 'reward' : 'max']: v }; });
+    const m = await adsTask(store, cfg, s.id);
+    return tg.send(chatId, '✅ Saved.\n\n' + m.text, { reply_markup: m.kb });
+  }
+  if (s.step === 'ad_first' || s.step === 'ad_every') {
+    const v = Number(text.replace(/[, ]/g, ''));
+    const first = s.step === 'ad_first';
+    const lo = first ? 5 : 15, hi = first ? 600 : 3600;
+    if (!(Number.isInteger(v) && v >= lo && v <= hi)) return tg.send(chatId, `❌ Send a whole number of seconds from ${lo} to ${hi}, or tap Cancel.`, { reply_markup: cancelKb('ad_ip') });
+    state.delete(from);
+    await adSave(store, (a) => { a.int.pond = { ...(a.int.pond || {}), [first ? 'first' : 'every']: v }; });
+    const m = await adsPond(store, cfg);
+    return tg.send(chatId, '✅ Saved.\n\n' + m.text, { reply_markup: m.kb });
+  }
+  if (s.step === 'bn_login') {
+    const v = text.split(/[\s,;]+/).filter(Boolean).map(Number);
+    if (v.length !== 7 || !v.every(okGold)) return tg.send(chatId, `❌ Send exactly <b>7</b> whole numbers from 1 to ${n0(game.BONUS_MAX)}, like:\n<code>10 20 30 40 50 75 100</code>\n\nTry again, or tap Cancel.`, { reply_markup: cancelKb('a_bn') });
+    state.delete(from);
+    await bnSave(store, (b) => { b.daily = v; });
+    const m = await bonusMenu(store, cfg);
+    return tg.send(chatId, '✅ Daily login rewards saved.\n\n' + m.text, { reply_markup: m.kb });
+  }
+  if (s.step === 'bn_rew') {
+    const v = Number(text.replace(/[, ]/g, ''));
+    if (!okGold(v)) return tg.send(chatId, `❌ Send a whole number from 1 to ${n0(game.BONUS_MAX)}, or tap Cancel.`, { reply_markup: BN_BACK(s.id) });
+    state.delete(from);
+    await bnSave(store, (b) => { b.tasks[s.id] = { ...(b.tasks[s.id] || {}), reward: v }; });
+    const m = await bonusTask(store, cfg, s.id);
+    return tg.send(chatId, '✅ Reward saved.\n\n' + m.text, { reply_markup: m.kb });
+  }
+  if (s.step === 'bn_link') {
+    let link = '';
+    if (text.toLowerCase() !== 'default') {
+      const n = text.startsWith('@') || /t\.me\/[A-Za-z0-9_]+\/?$/i.test(text) ? tasks.channelName(text) : null;
+      link = n ? 'https://t.me/' + n : /^https?:\/\/[^\s<>"']{4,300}$/i.test(text) ? text : '';
+      if (!link) return tg.send(chatId, '❌ Send @channel, a t.me link or a full https:// link, or tap Cancel.', { reply_markup: BN_BACK('news') });
+    }
+    state.delete(from);
+    await bnSave(store, (b) => { b.tasks.news = { ...(b.tasks.news || {}), link }; });
+    const m = await bonusTask(store, cfg, 'news');
+    return tg.send(chatId, '✅ Link saved.\n\n' + m.text, { reply_markup: m.kb });
+  }
+  if (s.step === 'tklogo') {
+    const back = { inline_keyboard: [[{ text: '◀️ Tasks', callback_data: 'a_tkl:' + s.cat + ':0' }]] };
+    if (/^(remove|delete|none)$/i.test(text)) {
+      state.delete(from);
+      await store.taskSet(s.id, { logo: null });
+      return tg.send(chatId, '✅ Logo removed.', { reply_markup: back });
+    }
+    const logo = tasks.cleanLogo(text);
+    if (!logo || logo.startsWith('data:')) return tg.send(chatId, '❌ Send a <b>photo</b>, or a picture link that starts with https://, or the word <code>remove</code>. Or tap Cancel.', { reply_markup: cancelKb('a_tkl:' + s.cat + ':0') });
+    state.delete(from);
+    await store.taskSet(s.id, { logo });
+    return tg.send(chatId, '✅ Logo saved. Players see it on the Tasks page.', { reply_markup: back });
+  }
+  if (s.step === 'tkrew') {
+    const v = Number(text.replace(/[, ]/g, ''));
+    if (!okGold(v)) return tg.send(chatId, `❌ Send a whole number from 1 to ${n0(game.BONUS_MAX)}, or tap Cancel.`, { reply_markup: cancelKb('a_tkl:' + s.cat + ':0') });
+    state.delete(from);
+    await store.taskSet(s.id, { reward: v });
+    const l = await tasksList(store, s.cat, 0);
+    return tg.send(chatId, '✅ Reward saved.\n\n' + l.text, { reply_markup: l.kb });
+  }
+  if (s.step === 'user') {
+    const u = await store.findUser(text);
+    state.delete(from);
+    if (!u) return tg.send(chatId, '❌ No player found for "' + esc(text.slice(0, 40)) + '".', { reply_markup: MENU });
+    const p = await userPanel(store, u._id, now);
+    return tg.send(chatId, p.text, { reply_markup: p.kb });
+  }
+  if (s.step === 'give') {
+    const amt = Number(text.replace(/[, ]/g, ''));
+    if (!Number.isInteger(amt) || amt === 0) return tg.send(chatId, '❌ Send a whole number (like 500 or -200), or tap Cancel.', { reply_markup: cancelKb('u_' + s.uid) });
+    state.delete(from);
+    try {
+      await mutate(store, s.uid, (d) => { game.adminGive(d, s.cur, amt, now); return ''; }, now);
+    } catch (e) { return tg.send(chatId, '❌ ' + esc(e.message), { reply_markup: cancelKb('u_' + s.uid) }); }
+    if (amt > 0) tell(s.uid, `🎁 You received <b>${n0(amt)} ${s.cur === 'gold' ? 'gold' : '$POND'}</b> from the admin!`);
+    const p = await userPanel(store, s.uid, now);
+    return tg.send(chatId, `✅ ${amt > 0 ? 'Gave' : 'Took'} <b>${n0(Math.abs(amt))} ${s.cur === 'gold' ? 'gold' : '$POND'}</b>.\n\n` + p.text, { reply_markup: p.kb });
+  }
+  if (s.step === 'pr_new') {
+    const kind = s.kind === 'pond' ? 'pond' : 'gold';
+    const nums = text.split('\n').map((x) => x.trim()).filter(Boolean).map((x) => Number(x.replace(/[, ]/g, '')));
+    const amt = nums[0], max = nums[1], hours = nums[2] === undefined ? 24 : nums[2], count = nums[3] === undefined ? 2 : nums[3];
+    const again = (m) => tg.send(chatId, '❌ ' + m + '\n\nSend it again, or tap Cancel.', { reply_markup: cancelKb('a_pr') });
+    const top = kind === 'pond' ? game.PROMO_POND_MAX : game.BONUS_MAX;
+    if (!Number.isInteger(amt) || amt < 1 || amt > top) return again(`Line 1: ${pUnit(kind)} must be a whole number from 1 to ${n0(top)}.`);
+    if (!Number.isInteger(max) || max < 1 || max > 1000000) return again('Line 2: players per code must be a whole number from 1 to 1,000,000.');
+    if (!Number.isInteger(hours) || hours < 1 || hours > 720) return again('Line 3: hours must be a whole number from 1 to 720.');
+    if (!Number.isInteger(count) || count < 1 || count > 5) return again('Line 4: number of codes must be from 1 to 5.');
+    // old finished codes (expired more than 2 days ago) are cleaned up first so the list never fills up
+    const c0 = await store.getCfg();
+    const left = Object.keys(game.promoTable(c0.bonus)).filter((k) => { const e = Number(game.promoTable(c0.bonus)[k].exp); return !(e > 0 && e < now - 2 * 86400000); });
+    if (left.length + count > game.PROMO_ADMIN_MAX) return again(`You already have ${left.length} codes (limit ${game.PROMO_ADMIN_MAX}). Delete some old ones first.`);
+    state.delete(from);
+    const codes = [];
+    await bonusSave(store, (b) => {
+      if (!b.promos || typeof b.promos !== 'object') b.promos = {};
+      for (const k of Object.keys(b.promos)) { const e = Number(b.promos[k].exp); if (e > 0 && e < now - 2 * 86400000) delete b.promos[k]; }
+      while (codes.length < count) {
+        const code = String(crypto.randomInt(100000, 1000000)); // 6 digits
+        if (Object.prototype.hasOwnProperty.call(b.promos, code) || codes.includes(code)) continue;
+        codes.push(code);
+        b.promos[code] = { kind, amt, max, used: 0, at: now, exp: now + hours * 3600000 };
+      }
+    });
+    const ch = await announcePromo(ctx, chatId, codes, kind, amt, max, hours);
+    return tg.send(chatId, `✅ <b>Promo codes created</b>\n\n${codes.map((c) => `<code>${c}</code>`).join('\n')}\n\n${kind === 'pond' ? '🌊' : '💰'} ${n0(amt)} ${pUnit(kind)} each · 👥 ${n0(max)} players per code · ⏰ ${hours} h\n📣 Channel: ${ch}\n📢 Sending to all players now… I will tell you when it is finished.`, { reply_markup: { inline_keyboard: [[{ text: '🎟 Promo Codes', callback_data: 'a_pr' }], [{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]] } });
+  }
+  if (s.step === 'bc') {
+    state.set(from, { step: 'bc_ok', text: text.slice(0, 3500) });
+    return tg.send(chatId, `📢 <b>Preview</b>\n\n${text.slice(0, 3500)}\n\nSend to <b>all players</b>?`, { reply_markup: { inline_keyboard: [[{ text: '✅ Send now', callback_data: 'bc_go' }], [{ text: '◀️ Cancel', callback_data: 'a_menu' }]] } });
+  }
+  return tg.send(chatId, TITLE, { reply_markup: MENU });
+}
+
+module.exports = { handleUpdate, fmtBD, state };
