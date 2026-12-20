@@ -13,6 +13,8 @@ const INDEX_SPECS = [
   { label: 'open withdrawals', key: { 'wd.st': 1 }, opts: { sparse: true } },
   { label: 'newest players', key: { created: -1 } },
   { label: 'last seen', key: { seen: -1 } },
+  { label: 'accounts per device', key: { dev: 1 }, opts: { sparse: true } },
+  { label: 'accounts per IP', key: { ipH: 1 }, opts: { sparse: true } },
   { label: 'locked accounts', key: { locked: 1 }, opts: { partialFilterExpression: { locked: true } } },
   // TTL = MongoDB deletes the player by itself after the time. "overdue" = documents that should already be gone
   // (t(secs) = the date that long ago, plus 2 hours of grace for MongoDB's 60-second sweeper). Days come from lib-game.js.
