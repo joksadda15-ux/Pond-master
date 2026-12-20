@@ -38,6 +38,11 @@ function load(env = process.env) {
     webhookSecret: env.WEBHOOK_SECRET || '',
     // Partner tasks (Tgrass). Leave empty to hide the sponsor card. Key comes from tgrass.space
     tgrassKey: env.TGRASS_API_KEY || '',
+    // New-player check (Cloudflare Turnstile). Secret key from the Cloudflare dashboard > Turnstile. Empty = no check.
+    turnstileSecret: env.TURNSTILE_SECRET || '',
+    // Account limits per device / per internet address (IP). 0 = no limit. Mobile networks share IPs, so the IP limit is higher.
+    maxPerDevice: env.MAX_ACCOUNTS_PER_DEVICE === undefined ? 2 : Math.max(0, Number(env.MAX_ACCOUNTS_PER_DEVICE) || 0),
+    maxPerIp: env.MAX_ACCOUNTS_PER_IP === undefined ? 5 : Math.max(0, Number(env.MAX_ACCOUNTS_PER_IP) || 0),
     gameUrl: env.GAME_URL || 'https://pondmaster.click',
     proofChannel: env.PROOF_CHANNEL || '', // optional: paid withdrawals are posted here (bot must be admin), e.g. @pond_proofs
   };
