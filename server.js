@@ -55,6 +55,9 @@ async function main() {
       running = true;
       try {
         const done = await tasks.sweepOrders({ store, cfg, now: Date.now() });
+        for (const c of done.cancelled || []) {
+          tg.send(c.uid, `⌛ <b>Order cancelled</b>\n📌 ${tg.esc(c.title || '')}\nNo payment arrived within 15 minutes, so the order was cancelled. You can make a new one on the Tasks page.`).catch(() => {});
+        }
         for (const r of done) {
           tg.send(r.uid, `✅ <b>Payment received!</b>\n📌 ${tg.esc(r.task.title)} · ${r.task.max} completions\nYour task is now live on the Tasks page.`).catch(() => {});
           for (const id of cfg.adminIds) tg.send(id, `🆕 <b>Player task bought (auto)</b>\n👤 <code>${r.uid}</code>\n📌 ${tg.esc(r.task.title)} · ${r.task.max} completions · 💎 ${r.ton} Gram`).catch(() => {});
