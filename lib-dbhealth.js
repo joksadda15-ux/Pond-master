@@ -14,6 +14,7 @@ const INDEX_SPECS = [
   { label: 'newest players', key: { created: -1 } },
   { label: 'last seen', key: { seen: -1 } },
   { label: 'accounts per device', key: { dev: 1 }, opts: { sparse: true } },
+  { label: 'accounts per phone fingerprint', key: { fp: 1, ipH: 1 }, opts: { sparse: true } },
   { label: 'accounts per IP', key: { ipH: 1 }, opts: { sparse: true } },
   { label: 'locked accounts', key: { locked: 1 }, opts: { partialFilterExpression: { locked: true } } },
   // TTL = MongoDB deletes the player by itself after the time. "overdue" = documents that should already be gone
