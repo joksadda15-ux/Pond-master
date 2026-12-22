@@ -31,6 +31,8 @@ const INDEX_SPECS = [
     overdue: (t) => ({ doneAt: { $lt: t(game.TASK_KEEP_DAYS * DAY) } }) },
   { coll: 'taskOrders', label: 'task orders (30d after paid / cancelled)', key: { ttlAt: 1 }, opts: { expireAfterSeconds: 30 * DAY }, ttl: true,
     overdue: (t) => ({ ttlAt: { $lt: t(30 * DAY) } }) },
+  { coll: 'adGrants', label: 'Adsgram confirmations (1h)', key: { at: 1 }, opts: { expireAfterSeconds: 3600 }, ttl: true,
+    overdue: (t) => ({ at: { $lt: t(3600) } }) },
   { coll: 'taskOrders', label: 'task orders by player', key: { uid: 1, status: 1 } },
 ];
 
