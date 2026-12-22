@@ -419,11 +419,14 @@ async function userMsgPaid(w, tx) {
 
 async function postProof(ctx, row, tx) {
   const ch = ctx.cfg.proofChannel;
-  if (!ch) return;
+  if (!ch) {
+    console.error(JSON.stringify({ level: 'warn', msg: 'proof post skipped: PROOF_CHANNEL is empty' }));
+    return;
+  }
   const link = tx ? 'https://tonviewer.com/transaction/' + tx : 'https://tonviewer.com/' + encodeURIComponent(row.w.addr);
   await tg
     .send(ch, `🎉 <b>New payout paid</b> 🎉\n\n👤 <b>${esc(row.name || 'Player')}</b>\n🌊 ${n0(row.w.amt)} $POND → <b>${ton4(row.w.ton)} Gram</b>\n💳 <code>${esc(row.w.addr)}</code>\n🔗 <a href="${esc(link)}">View Transaction</a>`)
-    .catch(() => {});
+    .catch((e) => console.error(JSON.stringify({ level: 'warn', msg: 'proof post failed (' + ch + '): ' + String(e && e.message).slice(0, 160) })));
 }
 
 async function approveAuto(ctx, uid, wid, now) {
