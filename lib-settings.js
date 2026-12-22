@@ -37,6 +37,8 @@ function apply(cfg, doc) {
   for (const k of Object.keys(KEYS)) {
     if (doc && doc[k] !== undefined) {
       const v = clean(k, doc[k]);
+      // an EMPTY proof channel saved long ago must not hide the real one ("off" switches the posts off)
+      if (k === 'proofChannel' && v === '') continue;
       if (v !== undefined) cfg[k] = v;
     }
   }
