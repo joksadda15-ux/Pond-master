@@ -19,7 +19,7 @@ const { mutate } = require('./lib-store');
 
 // ===== EDIT HERE =====
 const CATS = ['daily', 'exclusive', 'partner', 'earn'];
-const DEFAULT_WAIT = { daily: 8, exclusive: 8, partner: 8, earn: 15 }; // seconds the player must wait before "Claim"
+const DEFAULT_WAIT = { daily: 3, exclusive: 3, partner: 3, earn: 15 }; // seconds the player must wait before "Claim"
 const USER_TASK_REWARD = 5; // gold every completion of a PLAYER-made task pays
 const PACKAGES = { // completions : price in nanoTON (1 TON = 1,000,000,000)
   100: { count: 100, nano: 250000000 }, // 0.25 TON
@@ -55,7 +55,11 @@ const safeEq = (a, b) => {
 // a player-made task ALWAYS pays the current USER_TASK_REWARD (tasks saved before the change still carry the old number)
 const rewardOf = (t) => (t.usr ? USER_TASK_REWARD : t.reward);
 const isDaily = (t) => t.cat === 'daily' || t.rep === 'daily';
-const waitOf = (t) => (t.vt === 'api' ? 0 : Number(t.wait) > 0 ? Number(t.wait) : DEFAULT_WAIT[t.cat] || 8);
+const waitOf = (t) => {
+  if (t.vt === 'api') return 0;
+  const w = Number(t.wait) > 0 ? Number(t.wait) : DEFAULT_WAIT[t.cat] || 3;
+  return w === 8 ? 3 : w; // old tasks saved with the 8 s default now wait 3 s
+};
 
 // "@name", "t.me/name" or "https://t.me/name"  ->  "name"   (null if it is not a channel / group name)
 function channelName(v) {

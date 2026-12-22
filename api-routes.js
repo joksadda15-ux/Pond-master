@@ -275,6 +275,9 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
           if (okTs === null) throw new HttpError(503, 'verify_down', 'Check service is busy, try again in a minute');
           if (!okTs) throw new HttpError(403, 'verify', 'Check failed, try again');
         }
+        try {
+          console.log(JSON.stringify({ level: 'info', msg: 'new player check', maxDev: cfg.maxPerDevice, maxFp: cfg.maxPerFp, dev: extra.dev ? await store.countBy('dev', extra.dev) : -1, fpIp: extra.fp && extra.ipH ? await store.countWhere({ fp: extra.fp, ipH: extra.ipH }) : -1, ip: extra.ipH ? 1 : 0 }));
+        } catch (e) { /* log only */ }
         if (cfg.maxPerDevice > 0) {
           if (!extra.dev) throw new HttpError(400, 'bad_request', 'Please reopen the game');
           if ((await store.countBy('dev', extra.dev)) >= cfg.maxPerDevice) throw new HttpError(403, 'multi', 'Too many accounts on this device');
