@@ -602,16 +602,13 @@ async function payCommission(store, uid, refId, base, now, bonus) {
     if (!refId || !(base > 0)) return 0;
     const R = game.refCfg(bonus);
     if (!R.pct.some((p) => p > 0)) return 0;
-    let c0 = 0;
-    if (R.pct[0] > 0) {
-      await mutate(store, uid, (d) => { c0 = game.commissionGold(d, base, R.pct[0]); return ''; }, now);
-    }
+    let got = [];
+    await mutate(store, uid, (d) => { got = R.pct.map((p, lv) => game.commissionGold(d, base, p, lv)); return ''; }, now);
     await payChain(store, refId, uid, now, (lv, d) => {
-      const c = lv === 0 ? c0 : Math.floor((base * R.pct[lv]) / 100);
-      game.creditCommissionAmt(d, c, now, lv === 0 ? uid : null, lv);
+      game.creditCommissionAmt(d, got[lv], now, lv === 0 ? uid : null, lv);
       return '';
     });
-    return c0;
+    return got[0];
   } catch (e) {
     console.error(JSON.stringify({ level: 'warn', msg: 'commission failed: ' + String(e && e.message).slice(0, 120) }));
     return 0;

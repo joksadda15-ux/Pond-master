@@ -637,11 +637,12 @@ function creditCommission(s, boughtGold, now, friendId, pct, level) {
 // ---- Referral commission: the inviter gets a % of what the friend EARNS from tasks / daily events and SPENDS on fish ----
 // Small rewards would round down to 0 (5% of 5 gold), so the part that is not a whole gold yet is kept on the friend
 // (s.cmr, in 1/10000 gold) and added to the next time. Returns the whole gold the level-1 inviter gets now.
-function commissionGold(s, base, pct) {
+function commissionGold(s, base, pct, level) {
+  const key = level ? 'cmr' + (level + 1) : 'cmr'; // every level keeps its own "not yet a whole gold" rest
   const per = Math.round((Number(pct) || 0) * 100);
   if (per <= 0 || !(base > 0)) return 0;
-  const pts = (Number(s.cmr) || 0) + Math.floor(base) * per;
-  s.cmr = pts % 10000;
+  const pts = (Number(s[key]) || 0) + Math.floor(base) * per;
+  s[key] = pts % 10000;
   return Math.floor(pts / 10000);
 }
 // the inviter (or the inviter's inviter) receives a ready amount of gold
