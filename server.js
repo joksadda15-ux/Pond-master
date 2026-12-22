@@ -51,6 +51,7 @@ async function main() {
   // AUTO DEPOSIT CHECK (cron): every minute the server looks for paid "Create Task" orders and makes the task by itself,
   // so the player does not have to tap "I paid". If there is no unpaid order, nothing is called. Turn off: DEPOSIT_CRON=0.
   require('./lib-notify').start(store, cfg);
+  require('./lib-clean').start(store);
   if (process.env.DEPOSIT_CRON !== '0') { // sweepOrders does nothing while cfg.depositAddress is empty (it can now be set in MongoDB later)
     let running = false;
     const sweep = async () => {
