@@ -440,12 +440,16 @@ function adtview(s, p, now) {
 }
 
 // give one feed to one fish. The fish eats for 10 minutes, then the reward is ready.
+// every fish eats only its own feed (cheapest fish -> cheapest feed)
+const FISH_FEED = { clown: 'normal', tang: 'silver', turtle: 'platinum', koi: 'diamond', puffer: 'crystal', angel: 'legend' };
+
 function feedfish(s, p, now) {
   const f = feedById(p.id);
   const i = p.fish;
   if (!Number.isInteger(i) || i < 0 || i >= s.fishes.length) throw new GameError('bad_request', 'Unknown fish');
   const fish = s.fishes[i];
   if (fish.at && now < readyAt(fish)) throw new GameError('not_hungry', 'This fish is not hungry yet');
+  if (FISH_FEED[fish.id] && FISH_FEED[fish.id] !== p.id) throw new GameError('wrong_feed', 'This fish eats ' + feedById(FISH_FEED[fish.id]).n);
   if ((s.feed[p.id] || 0) < 1) throw new GameError('no_feed', 'You have no ' + f.n);
   settle(s, now); // pay out anything that is already finished
   // happy fish: the better of two rolls, unhappy fish: the worse of two rolls
