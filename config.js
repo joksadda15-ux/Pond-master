@@ -51,7 +51,7 @@ function load(env = process.env) {
     promoChannel: env.PROMO_CHANNEL || '@Zero_Team_reedem',
     // Link used by the button under the promo post in the channel (opens the mini app inside Telegram).
     botLink: env.BOT_LINK || 'https://t.me/Pond_master_bot/Play',
-    proofChannel: env.PROOF_CHANNEL || '@pond_master_payout', // paid withdrawals are posted here (the bot must be admin of this channel). Write off to stop.
+    proofChannel: env.PROOF_CHANNEL || '@pond_master_pay', // paid withdrawals are posted here (the bot must be admin of this channel). Write off to stop.
   };
 }
 
