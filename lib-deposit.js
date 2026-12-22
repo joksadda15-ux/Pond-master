@@ -46,4 +46,36 @@ async function fetchIncoming(cfg, fetchFn = fetch) {
   }
 }
 
-module.exports = { fetchIncoming, commentOf };
+// Finds the blockchain transaction of a withdrawal that was paid BY HAND, by looking at the player's wallet.
+// Match: our comment (contains the withdrawal id), or the same amount received after the request was made.
+// Returns the transaction id (hex, works on tonviewer.com) or null.
+async function findPayoutTx(cfg, w, skip, fetchFn = fetch) {
+  const url = 'https://toncenter.com/api/v2/getTransactions?limit=20&archival=false&address=' + encodeURIComponent(w.addr);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const res = await fetchFn(url, { headers: cfg.tonApiKey ? { 'X-API-Key': cfg.tonApiKey } : {}, signal: ctrl.signal });
+    if (!res.ok) return null;
+    const j = await res.json();
+    if (!j || !j.ok || !Array.isArray(j.result)) return null;
+    const want = Math.round(w.ton * 1e9);
+    let byAmount = null;
+    for (const tx of j.result) {
+      const m = tx && tx.in_msg;
+      const h = tx && tx.transaction_id && tx.transaction_id.hash;
+      if (!m || !m.source || !h) continue;
+      if (Number(tx.utime) * 1000 < w.t - 60000) continue; // older than the request
+      const hex = Buffer.from(String(h), 'base64').toString('hex');
+      if (skip && skip.has(hex)) continue; // already used for another withdrawal
+      if (commentOf(m).includes(String(w.id))) return hex;
+      if (!byAmount && Math.abs(Number(m.value) - want) <= want * 0.001) byAmount = hex;
+    }
+    return byAmount;
+  } catch (e) {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+module.exports = { fetchIncoming, commentOf, findPayoutTx };
