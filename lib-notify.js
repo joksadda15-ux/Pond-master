@@ -36,7 +36,7 @@ function start(store, cfg) {
           const u = await store.get(uid);
           if (!u || u.banned) continue;
           let ready = 0;
-          for (const f of u.fishes || []) if (f.rw > 0 && f.until <= now && f.until > (u.ntfPond || 0)) ready = Math.max(ready, f.until);
+          for (const f of Object.values(u.ponds || {})) if (f.rw > 0 && f.until <= now && f.until > (u.ntfPond || 0)) ready = Math.max(ready, f.until);
           if (ready) {
             await mutate(store, uid, (x) => { x.ntfPond = ready; return ''; }, now);
             await send(uid, '🌊 <b>Your pond is ready!</b>\nCollect your $POND now.');
