@@ -41,6 +41,7 @@ function load(env = process.env) {
     turnstileSecret: env.TURNSTILE_SECRET || '',
     adsgramSecret: env.ADSGRAM_SECRET || '', // secret word in the Adsgram Reward URL
     adsgramS2s: env.ADSGRAM_S2S === '1', // 1 = an Adsgram reward is paid only after Adsgram confirmed it (server to server)
+    pondS2s: env.POND_S2S === '1', // 1 = ponds 4-6 are collected only after Adsgram confirmed the ad (Reward URL with type=pond)
     // Account limits per device / per internet address (IP). 0 = no limit. Mobile networks share IPs, so the IP limit is higher.
     maxPerDevice: env.MAX_ACCOUNTS_PER_DEVICE === undefined ? 2 : Math.max(0, Number(env.MAX_ACCOUNTS_PER_DEVICE) || 0),
     // Same phone, different Telegram accounts: accounts with the same phone fingerprint AND the same internet address. 0 = off.
