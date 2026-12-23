@@ -145,7 +145,7 @@ async function healthReport(store, now) {
     } catch { checks.push('⚪ ' + label + ': could not check'); }
   };
   await run('negative gold / $POND', { $or: [{ coins: { $lt: 0 } }, { pnd: { $lt: 0 } }] });
-  await run('more than 12 fish', { 'fishes.12': { $exists: true } });
+  await run('more than 18 fish', { 'fishes.18': { $exists: true } });
   await run('withdrawals stuck in "paying" (>10 min)', { wd: { $elemMatch: { st: 'paying', payAt: { $lt: now - 600000 } } } });
   await run('withdrawals with UNCLEAR payment (check payout wallet)', { 'wd.st': 'unclear' });
   lines.push('🧪 <b>Data checks</b>\n' + checks.join('\n'));
