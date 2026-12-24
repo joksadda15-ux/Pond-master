@@ -54,7 +54,7 @@ function onAction(s, name, params, now) {
   const q = Number.isInteger(params.qty) ? params.qty : 1;
   if (name === 'buy') bump(s, 'fish', q, now);
   else if (name === 'buyfeed') bump(s, 'feed', q, now);
-  else if (name === 'feedpond') bump(s, 'feeding', (s.ponds[params.pond] || {}).n || 1, now);
+  else if (name === 'feedpond') bump(s, 'feeding', params.fedNow || 1, now);
   else if (name === 'adview' || name === 'adtview') bump(s, 'ad', 1, now);
 }
 

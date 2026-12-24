@@ -26,6 +26,7 @@ async function main() {
   server.requestTimeout = 15000;
   server.keepAliveTimeout = 5000;
   server.maxHeadersCount = 50;
+  server.maxConnections = 2000; // a connection flood cannot use up all the memory
   server.on('clientError', (err, socket) => {
     if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
     else socket.destroy();

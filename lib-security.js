@@ -56,6 +56,10 @@ class Penalty {
     const e = this.map.get(key);
     return !!(e && e.until && e.until > now);
   }
+  ban(key, now) {
+    if (!this.map.has(key) && this.map.size >= this.maxKeys) this.map.delete(this.map.keys().next().value);
+    this.map.set(key, { start: now, count: this.strikes, until: now + this.banMs });
+  }
   strike(key, now) {
     let e = this.map.get(key);
     if (!e || (!e.until && now - e.start >= this.windowMs) || (e.until && e.until <= now)) {
@@ -85,8 +89,14 @@ function timingSafeEq(a, b) {
 function clientIp(req, mode) {
   const h = req.headers;
   if (mode === 'cf' && typeof h['cf-connecting-ip'] === 'string') return h['cf-connecting-ip'].trim().slice(0, 64);
-  if ((mode === 'cf' || mode === 'xff') && typeof h['x-forwarded-for'] === 'string') {
+  if (mode === 'xff' && typeof h['x-forwarded-for'] === 'string') {
     return h['x-forwarded-for'].split(',')[0].trim().slice(0, 64);
+  }
+  // 'cf' without the Cloudflare header: X-Forwarded-For can be faked by the sender to dodge the limits.
+  // It is trusted only when our own proxy on this server added it (then the LAST address is the real one).
+  const sock = (req.socket && req.socket.remoteAddress) || '';
+  if (mode === 'cf' && typeof h['x-forwarded-for'] === 'string' && /^(::1|127\.|::ffff:127\.)/.test(sock)) {
+    return h['x-forwarded-for'].split(',').pop().trim().slice(0, 64);
   }
   return (req.socket && req.socket.remoteAddress) || 'unknown';
 }

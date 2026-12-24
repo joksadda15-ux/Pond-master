@@ -21,6 +21,8 @@ const adminBot = require('./lib-admin');
 // Tasks page endpoints (lib-tasks.js)
 const TASK_API = new Set(['tasks', 'taskstart', 'taskdone', 'tkverify', 'tkpkg', 'tkcancel', 'tkcheck', 'tkmine', 'tgrass', 'leaders', 'event', 'evstart', 'evclaim']);
 
+const MAX_IN_FLIGHT = 300;
+
 // Cloudflare Turnstile: true = passed, false = failed, null = Cloudflare could not be reached
 async function verifyTurnstile(secret, token, ip) {
   const ctrl = new AbortController();
@@ -113,6 +115,9 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
   };
 
   const ipLimit = new sec.RateLimiter({ windowMs: 60000, max: cfg.ipPerMin });
+  // flood guard: an address that sends 3x more than the normal limit is banned for 15 minutes
+  const floodLimit = new sec.RateLimiter({ windowMs: 60000, max: cfg.ipPerMin * 3 });
+  let inFlight = 0; // requests being worked on right now
   const userLimit = new sec.RateLimiter({ windowMs: 10000, max: cfg.userPer10s });
   const loginLimit = new sec.RateLimiter({ windowMs: 60000, max: 20 });
   const promoLimit = new sec.RateLimiter({ windowMs: 60000, max: 5 });
@@ -145,6 +150,11 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
       throw new HttpError(403, 'forbidden', 'Forbidden');
     }
 
+    if (!floodLimit.hit(ip, now).allowed) {
+      penalty.ban(ip, now);
+      console.log(JSON.stringify({ level: 'warn', msg: 'flood: address banned for 15 minutes', ip }));
+      throw new HttpError(429, 'blocked', 'Too many bad requests. Try later.', { retry: 900 });
+    }
     const r = ipLimit.hit(ip, now);
     if (!r.allowed) throw tooMany(r);
 
@@ -207,7 +217,10 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
 
     const isAction = name && Object.prototype.hasOwnProperty.call(game.ACTIONS, name);
     const isTask = !!name && TASK_API.has(name);
-    if (!name || (name !== 'login' && !isAction && !isTask)) throw new HttpError(404, 'not_found', 'Not found');
+    if (!name || (name !== 'login' && !isAction && !isTask)) {
+      penalty.strike(ip, now); // scanners and attack tools guess addresses
+      throw new HttpError(404, 'not_found', 'Not found');
+    }
     if (req.method !== 'POST') throw new HttpError(405, 'bad_method', 'Use POST', {});
 
     const body = await readJson(req);
@@ -454,7 +467,7 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
         console.error(JSON.stringify({ level: 'warn', msg: 'withdraw serial/notice failed: ' + String(e && e.message).slice(0, 120) }));
       }
     }
-    if (name === 'checkdep' && cfg.adminIds.length) {
+    if (name === 'checkdep' && boughtGold > 0 && cfg.adminIds.length) {
       const d0 = doc.deps[0];
       tellAdmins(`💰 <b>Gold deposit</b>\n👤 ${tg.esc(doc.name)} · <code>${uid}</code>\n💎 ${d0 ? d0.ton : '?'} Gram → ${result}`);
     }
@@ -462,6 +475,12 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
   }
 
   return async function handler(req, res) {
+    // overload guard: answer "busy" at once instead of letting a flood fill the memory and the database
+    if (inFlight >= MAX_IN_FLIGHT) {
+      res.writeHead(503, { 'Retry-After': '5', Connection: 'close' });
+      return res.end();
+    }
+    inFlight += 1;
     try {
       await route(req, res);
     } catch (e) {
@@ -476,6 +495,8 @@ function createApp({ cfg, store, clock = () => Date.now() }) {
       // never show internal details to the outside
       console.error(JSON.stringify({ level: 'error', msg: String(e && e.message).slice(0, 300) }));
       return send(res, 500, { ok: false, error: 'server_error', message: 'Something went wrong' });
+    } finally {
+      inFlight -= 1;
     }
   };
 }

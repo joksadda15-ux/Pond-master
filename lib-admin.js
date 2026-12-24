@@ -46,7 +46,7 @@ const MENU = {
     [{ text: '👥 Referral Settings', callback_data: 'a_rfs' }, { text: '🏆 Top 10 Referrers', callback_data: 'a_top' }],
     [{ text: '🐟 Fish Limits', callback_data: 'a_fl' }, { text: '🗄 Database Health', callback_data: 'a_dbh' }],
     [{ text: '🎟 Promo Codes', callback_data: 'a_pr' }, { text: '🏆 Event Pass', callback_data: 'a_ev' }],
-    [{ text: '💧 Pond Rewards', callback_data: 'a_pnd' }],
+    [{ text: '💧 Pond Rewards', callback_data: 'a_pnd' }, { text: '🛒 Feed Buy Limit', callback_data: 'a_fb' }],
   ],
 };
 const BACK = { inline_keyboard: [[{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]] };
@@ -313,6 +313,21 @@ async function fishMenu(store, cfg) {
   kb.push([{ text: '◀️ Back to Menu', callback_data: 'a_menu' }]);
   return { text, kb: { inline_keyboard: kb } };
 }
+// ----- Daily feed BUY limit (how many of each feed a player can buy with gold per day) -----
+async function feedBuyMenu(store, cfg) {
+  const S = await settings(store, cfg);
+  let text = '🛒 <b>Feed Buy Limit</b>\n\nHow many of each feed a player can buy with gold per day. Tap a feed to change it.\n\n';
+  const kb = [];
+  for (const id of Object.keys(game.FEED)) {
+    const v = game.feedBuyMax(id, S.bonus);
+    text += `• ${game.FEED[id].n} · <b>${v}</b>/day\n`;
+    kb.push([{ text: `${game.FEED[id].n} · ${v}/day`, callback_data: 'fb_' + id }]);
+  }
+  kb.push([{ text: '♻️ Reset to 10', callback_data: 'fbrs' }]);
+  kb.push([{ text: '◀️ Menu', callback_data: 'a_menu' }]);
+  return { text, kb: { inline_keyboard: kb } };
+}
+
 // ----- Free-feed ads (feed shop "Watch ad" button) -----
 const FD_IDS = () => Object.keys(game.FEED).filter((id) => game.FEED[id].ads > 0);
 async function feedAdsMenu(store, cfg) {
@@ -920,6 +935,14 @@ async function handleUpdate(update, ctx) {
       state.set(from, { step: 'pn_set', id });
       return ed(`💧 <b>${game.FISH[id].n}</b>\n\nSend the $POND one fish makes (1 to ${game.POND_RW_MAX}).\nTo change the time too, add the hours after a space (1 to ${game.POND_H_MAX}).\n\nExamples:\n<code>40</code> → 40 $POND, same time\n<code>40 2</code> → 40 $POND every 2 hours`, cancelKb('a_pnd'));
     }
+    if (data === 'a_fb') { state.delete(from); const m = await feedBuyMenu(store, cfg); return ed(m.text, m.kb); }
+    if (data === 'fbrs') { await bonusSave(store, (b) => { delete b.feedBuy; }); const m = await feedBuyMenu(store, cfg); return ed('✅ All feeds: 10 per day again.\n\n' + m.text, m.kb); }
+    if (data.startsWith('fb_')) {
+      const id = data.slice(3);
+      if (!Object.prototype.hasOwnProperty.call(game.FEED, id)) return;
+      state.set(from, { step: 'fb_set', id });
+      return ed(`🛒 <b>${game.FEED[id].n}</b>\n\nSend how many a player can buy per day (0 to ${game.FEED_BUY_LIMIT_MAX}):`, cancelKb('a_fb'));
+    }
     if (data === 'a_fl') { state.delete(from); const m = await fishMenu(store, cfg); return ed(m.text, m.kb); }
     if (data === 'fl_rs') { await bonusSave(store, (b) => { delete b.fish; }); const m = await fishMenu(store, cfg); return ed('✅ All limits are 3 again.\n\n' + m.text, m.kb); }
     if (data.startsWith('fl_')) {
@@ -1104,6 +1127,14 @@ async function handleUpdate(update, ctx) {
     });
     const m = await pondMenu(store, cfg);
     return tg.send(chatId, '✅ Saved. Rounds already running keep the old numbers. Players see it after reopening the game.\n\n' + m.text, { reply_markup: m.kb });
+  }
+  if (s.step === 'fb_set') {
+    const v = Number(text.replace(/[, ]/g, ''));
+    if (!(Number.isInteger(v) && v >= 0 && v <= game.FEED_BUY_LIMIT_MAX)) return tg.send(chatId, `❌ Send a whole number from 0 to ${game.FEED_BUY_LIMIT_MAX}, or tap Cancel.`, { reply_markup: cancelKb('a_fb') });
+    state.delete(from);
+    await bonusSave(store, (b) => { if (!b.feedBuy || typeof b.feedBuy !== 'object') b.feedBuy = {}; b.feedBuy[s.id] = v; });
+    const m = await feedBuyMenu(store, cfg);
+    return tg.send(chatId, '✅ Saved. Players see it after reopening the game.\n\n' + m.text, { reply_markup: m.kb });
   }
   if (s.step === 'fl_set') {
     const v = Number(text.replace(/[, ]/g, ''));
