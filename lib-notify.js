@@ -21,8 +21,12 @@ function start(store, cfg) {
       const key = d.toISOString().slice(0, 10) + ':' + slot;
       const daily = slot >= 0 && st.daily !== key ? DAILY[slot] : null;
       const ids = [];
-      for (const c of tasks.CATS) for (const t of await store.tasksActive(c, 100)) ids.push(String(t.id || t._id));
-      const fresh = st.tasks && ids.some((i) => !st.tasks.includes(i));
+      const rows = [];
+      for (const c of tasks.CATS) for (const t of await store.tasksActive(c, 100)) rows.push(t);
+      for (const t of rows) ids.push(String(t.id || t._id));
+      const added = st.tasks ? rows.filter((t) => !st.tasks.includes(String(t.id || t._id))) : [];
+      const sponsor = added.filter((t) => t.usr); // tasks bought by players: their own message
+      const fresh = added.some((t) => !t.usr);
       // saved before sending, so a restart never sends the same message twice
       await store.setCfg({ ntf: { daily: daily ? key : st.daily || '', tasks: ids } });
       const extra = cfg.gameUrl ? { reply_markup: { inline_keyboard: [[{ text: '🐟 Open Pond Master', web_app: { url: cfg.gameUrl } }]] } } : {};
@@ -43,6 +47,8 @@ function start(store, cfg) {
           }
           if (daily) await send(uid, daily);
           if (fresh) await send(uid, '🆕 <b>New task added!</b>\nOpen the game and earn gold.');
+          // the buyer of the task is not told about his own task
+          if (sponsor.some((t) => Number(t.by) !== Number(uid))) await send(uid, '⭐ <b>New Sponsor task!</b>\nComplete the sponsor task and get <b>' + tasks.USER_TASK_REWARD + ' gold</b>.\n👉 Tasks → Sponsor');
         }
         if (users.length < 200) break;
       }
