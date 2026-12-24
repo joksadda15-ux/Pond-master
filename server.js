@@ -53,6 +53,9 @@ async function main() {
   // so the player does not have to tap "I paid". If there is no unpaid order, nothing is called. Turn off: DEPOSIT_CRON=0.
   require('./lib-notify').start(store, cfg);
   require('./lib-clean').start(store);
+  tasks.moveUserTasks(store)
+    .then((n) => { if (n) console.log(JSON.stringify({ level: 'info', msg: 'player tasks moved to Sponsor', n })); })
+    .catch((e) => console.error(JSON.stringify({ level: 'warn', msg: 'task move failed: ' + String(e && e.message).slice(0, 120) })));
   if (process.env.DEPOSIT_CRON !== '0') { // sweepOrders does nothing while cfg.depositAddress is empty (it can now be set in MongoDB later)
     let running = false;
     const sweep = async () => {
@@ -65,7 +68,8 @@ async function main() {
         }
         for (const r of done) {
           tg.send(r.uid, `✅ <b>Payment received!</b>\n📌 ${tg.esc(r.task.title)} · ${r.task.max} completions\nYour task is now live on the Tasks page.`).catch(() => {});
-          for (const id of cfg.adminIds) tg.send(id, `🆕 <b>Player task bought (auto)</b>\n👤 <code>${r.uid}</code>\n📌 ${tg.esc(r.task.title)} · ${r.task.max} completions · 💎 ${r.ton} Gram`).catch(() => {});
+          const buyer = await store.get(r.uid).catch(() => null);
+          for (const id of cfg.adminIds) tg.send(id, `🛒 <b>Sponsor task bought</b>\n👤 ${tg.esc((buyer && buyer.name) || '?')} · <code>${r.uid}</code>\n📌 ${tg.esc(r.task.title)}\n🔗 ${tg.esc(r.task.link)}\n✅ ${r.task.max} completions · 💎 ${r.ton} Gram`).catch(() => {});
         }
       } catch (e) {
         console.error(JSON.stringify({ level: 'warn', msg: 'deposit cron: ' + String(e && e.message).slice(0, 120) }));
