@@ -37,6 +37,8 @@ function load(env = process.env) {
     webhookSecret: env.WEBHOOK_SECRET || '',
     // Partner tasks (Tgrass). Leave empty to hide the sponsor card. Key comes from tgrass.space
     tgrassKey: env.TGRASS_API_KEY || '',
+    // Sponsor tasks from TRAFFY. Empty = hidden. Key: @Traffy_robot -> your bot -> API.
+    traffyKey: (env.TRAFFY_API_KEY || '').trim(),
     // New-player check (Cloudflare Turnstile). Secret key from the Cloudflare dashboard > Turnstile. Empty = no check.
     turnstileSecret: env.TURNSTILE_SECRET || '',
     adsgramSecret: env.ADSGRAM_SECRET || '', // secret word in the Adsgram Reward URL
