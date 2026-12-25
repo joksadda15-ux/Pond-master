@@ -72,6 +72,14 @@ async function rentedFish(store, now = Date.now()) {
   return (r && r.modifiedCount) || 0;
 }
 
+// daily user numbers older than 30 days are removed
+async function oldDays(store, now = Date.now()) {
+  if (!store.db) return 0;
+  const lim = 'dau:' + new Date(now - 30 * DAY).toISOString().slice(0, 10);
+  const r = await store.db.collection('counters').deleteMany({ _id: { $gte: 'dau:', $lt: lim } });
+  return (r && r.deletedCount) || 0;
+}
+
 // Event Pass: keep last month, this month and the published next month. Anything older is deleted,
 // both the month's task list (settings) and the players' progress for it. The admin's draft is never touched.
 const prevMonth = (now) => {
@@ -110,6 +118,7 @@ function start(store) {
       const codes = await promos(store);
       const tasks = await oldTasks(store);
       const rent = await rentedFish(store);
+      await oldDays(store);
       if (codes || tasks || rent) console.log(JSON.stringify({ level: 'info', msg: 'clean done', promosRemoved: codes, tasksRemoved: tasks, rentEnded: rent }));
     } catch (e) {
       console.error(JSON.stringify({ level: 'warn', msg: 'clean failed: ' + String(e && e.message).slice(0, 120) }));
