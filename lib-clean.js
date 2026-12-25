@@ -1,26 +1,68 @@
 'use strict';
-// Weekly cleaning (keeps the free MongoDB plan small). Player data resets itself every day (ads / feed counters)
-// and old accounts, tasks and task orders are removed by TTL indexes (see lib-dbhealth.js); this removes dead promo codes and old Event Pass months.
-const { monthOf } = require('./lib-event');
+// Cleaning (keeps the free MongoDB plan small).
+//  - every 10 minutes: promo codes whose time is over are deleted; tasks older than 30 days are deleted
+//  - every week: old Event Pass months are deleted
+// Players, task orders and ad confirmations are removed by TTL indexes (see lib-dbhealth.js).
+const { monthOf, nextMonth } = require('./lib-event');
 const WEEK = 7 * 24 * 3600 * 1000;
-const KEEP = 7 * 24 * 3600 * 1000; // an ended promo code is kept 7 days, then deleted
+const DAY = 24 * 3600 * 1000;
+const TASK_DAYS = 30;
 
-async function promos(store) {
-  if (!store.db) return 0; // in-memory store (tests)
-  const col = store.db.collection('botSettings');
-  const d = await col.findOne({ _id: 'cfg' }, { projection: { 'bonus.promos': 1 } });
-  const all = (d && d.bonus && d.bonus.promos) || {};
-  const now = Date.now();
+// a promo code is deleted as soon as its time is over (old codes without an end time: 24 h after they were made)
+async function promos(store, now = Date.now()) {
+  const c = await store.getCfg();
+  const all = (c.bonus && c.bonus.promos) || {};
   const dead = Object.keys(all).filter((k) => {
     const p = all[k] || {};
-    const ended = (Number(p.exp) > 0 && Number(p.exp) < now - KEEP) || (Number(p.max) > 0 && Number(p.used || 0) >= Number(p.max) && Number(p.at || 0) < now - KEEP);
-    return /^[A-Z0-9]{1,32}$/.test(k) && ended;
+    const end = Number(p.exp) > 0 ? Number(p.exp) : Number(p.at) > 0 ? Number(p.at) + DAY : 0;
+    return /^[A-Z0-9]{1,32}$/.test(k) && end > 0 && end < now;
   });
   if (!dead.length) return 0;
-  const unset = {};
-  for (const k of dead) unset['bonus.promos.' + k] = '';
-  await col.updateOne({ _id: 'cfg' }, { $unset: unset });
+  if (store.db) { // remove only these codes (the "used" counters of the running codes are not touched)
+    const unset = {};
+    for (const k of dead) unset['bonus.promos.' + k] = '';
+    await store.db.collection('botSettings').updateOne({ _id: 'cfg' }, { $unset: unset });
+    store._cfgAt = 0; // forget the cached settings
+  } else {
+    for (const k of dead) delete all[k];
+    await store.setCfg({ bonus: c.bonus });
+  }
   return dead.length;
+}
+
+// Tasks older than 30 days are deleted. NOT deleted:
+//  - a task the admin pinned (📌 in the admin bot)
+//  - a task a player paid for that is not full yet (he has not received what he paid for)
+//  - a task connected to the published Event Pass (this or next month), as long as that pass runs:
+//    the same link / channel as a pass step; or, for "complete N tasks" steps, the newest N tasks
+// The very first deletion happens 24 hours after this rule starts, so the admin has time to pin tasks.
+async function oldTasks(store, now = Date.now()) {
+  const c = await store.getCfg();
+  if (!c.taskTtlFrom) { await store.setCfg({ taskTtlFrom: now }); return 0; }
+  if (now - c.taskTtlFrom < DAY) return 0;
+  const pass = c.evPass || {};
+  const steps = [monthOf(now), nextMonth(now)].flatMap((m) => (Array.isArray(pass[m]) ? pass[m] : []));
+  const needed = (k) => Math.max(0, ...steps.filter((s) => s.k === k).map((s) => Number(s.n) || 0));
+  let offer = needed('offer');
+  let posts = needed('posts');
+  const links = new Set(steps.flatMap((s) => [s.url, s.ch ? 'https://t.me/' + s.ch.slice(1) : '']).filter(Boolean));
+  const rows = await store.tasksFind({}, 5000, 0);
+  rows.sort((a, b) => Number(b.at) - Number(a.at)); // newest first
+  let n = 0;
+  for (const t of rows) {
+    // the newest open tasks are the ones the count steps need
+    let need = false;
+    if (t.on && !(t.until && now > t.until) && !(t.max && t.done >= t.max)) {
+      if (offer > 0) { offer -= 1; need = true; }
+      if (posts > 0 && t.vt === 'post') { posts -= 1; need = true; }
+    }
+    if (need || !(Number(t.at) > 0) || now - t.at < TASK_DAYS * DAY) continue;
+    if (t.keep || (t.usr && !(t.max && t.done >= t.max))) continue;
+    if (links.has(t.link)) continue;
+    await store.taskDelete(t._id);
+    n += 1;
+  }
+  return n;
 }
 
 // Event Pass: keep last month, this month and the published next month. Anything older is deleted,
@@ -50,15 +92,25 @@ function start(store) {
       const st = (await store.getCfg()).clean || 0;
       if (Date.now() - st < WEEK) return;
       await store.setCfg({ clean: Date.now() });
-      const n = await promos(store);
       const p = await oldPasses(store);
-      console.log(JSON.stringify({ level: 'info', msg: 'weekly clean done', promosRemoved: n, passMonthsRemoved: p.months, passPlayersCleared: p.players }));
+      console.log(JSON.stringify({ level: 'info', msg: 'weekly clean done', passMonthsRemoved: p.months, passPlayersCleared: p.players }));
     } catch (e) {
       console.error(JSON.stringify({ level: 'warn', msg: 'weekly clean failed: ' + String(e && e.message).slice(0, 120) }));
     }
   };
+  const often = async () => {
+    try {
+      const codes = await promos(store);
+      const tasks = await oldTasks(store);
+      if (codes || tasks) console.log(JSON.stringify({ level: 'info', msg: 'clean done', promosRemoved: codes, tasksRemoved: tasks }));
+    } catch (e) {
+      console.error(JSON.stringify({ level: 'warn', msg: 'clean failed: ' + String(e && e.message).slice(0, 120) }));
+    }
+  };
   setTimeout(run, 60 * 1000).unref();
   setInterval(run, 6 * 3600 * 1000).unref();
+  setTimeout(often, 90 * 1000).unref();
+  setInterval(often, 10 * 60 * 1000).unref();
 }
 
-module.exports = { start, oldPasses };
+module.exports = { start, oldPasses, promos, oldTasks };
