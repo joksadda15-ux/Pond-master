@@ -36,7 +36,7 @@ const TYPES = {
 };
 // steps the player does by opening a link (nothing is counted for them)
 const isStep = (k) => k === 'link' || k === 'channel' || !!TYPES[k].post;
-const REWARD_TYPES = ['gold', 'pond', 'feed', 'fish'];
+const REWARD_TYPES = ['gold', 'pond', 'feed', 'fish', 'rent']; // rent = a fish for some days (a = days)
 
 const ge = (code, msg) => new game.GameError(code, msg);
 const monthOf = (ms) => new Date(ms + BD_MS).toISOString().slice(0, 7);
@@ -71,6 +71,7 @@ function rewardText(r) {
   if (r.t === 'gold') return r.a + ' Gold';
   if (r.t === 'pond') return r.a + ' $POND';
   if (r.t === 'feed') return r.a + '× ' + game.FEED[r.id].n;
+  if (r.t === 'rent') return game.FISH[r.id].n + ' (' + r.a + (r.a > 1 ? ' days)' : ' day)');
   return game.FISH[r.id].n;
 }
 
@@ -172,10 +173,10 @@ async function claim(ctx, body) {
 // one message with the numbers / lines for a new task -> { task } | { error }
 function parseTask(k, rt, rid, text) {
   if (!TYPES[k] || !REWARD_TYPES.includes(rt)) return { error: 'Start again with ➕ Add Task.' };
-  if ((rt === 'feed' && !game.FEED[rid]) || (rt === 'fish' && !game.FISH[rid])) return { error: 'Start again with ➕ Add Task.' };
+  if ((rt === 'feed' && !game.FEED[rid]) || ((rt === 'fish' || rt === 'rent') && !game.FISH[rid])) return { error: 'Start again with ➕ Add Task.' };
   const num = (v) => Number(String(v).replace(/,/g, ''));
   const whole = (v, max) => Number.isInteger(v) && v >= 1 && v <= max;
-  const MAX = { gold: 1000000, pond: 1000000, feed: 100, fish: 1 };
+  const MAX = { gold: 1000000, pond: 1000000, feed: 100, fish: 1, rent: 60 };
   const task = { k, n: 1, r: { t: rt, id: rid || null, a: 1 } };
   let amount;
   if (k === 'link') {
