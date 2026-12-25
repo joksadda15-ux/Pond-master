@@ -27,7 +27,15 @@ const TYPES = {
   offer: { e: '🤝', name: 'Offer tasks', title: (n) => `Complete ${n} offer ${plural(n, 'task', 'tasks')}`, go: 'offer' },
   link: { e: '🔗', name: 'Visit a link', go: 'link' },
   channel: { e: '📣', name: 'Join a channel', go: 'link' },
+  posts: { e: '📣', name: 'Channel tasks (count)', title: (n) => `Complete ${n} channel ${plural(n, 'task', 'tasks')}`, go: 'posts' },
+  p_react: { e: '👍', name: 'React to a post', post: 'React to the post', go: 'link' },
+  p_view: { e: '👀', name: 'Read a post', post: 'Read the post', go: 'link' },
+  p_comment: { e: '💬', name: 'Comment on post', post: 'Comment on the post', go: 'link' },
+  p_share: { e: '↗️', name: 'Share a post', post: 'Share the post', go: 'link' },
+  p_vote: { e: '🗳', name: 'Vote in a poll', post: 'Vote in the poll', go: 'link' },
 };
+// steps the player does by opening a link (nothing is counted for them)
+const isStep = (k) => k === 'link' || k === 'channel' || !!TYPES[k].post;
 const REWARD_TYPES = ['gold', 'pond', 'feed', 'fish'];
 
 const ge = (code, msg) => new game.GameError(code, msg);
@@ -58,7 +66,7 @@ function onAction(s, name, params, now) {
   else if (name === 'adview' || name === 'adtview') bump(s, 'ad', 1, now);
 }
 
-const titleOf = (t) => (t.k === 'link' ? t.title : t.k === 'channel' ? 'Join ' + t.ch : TYPES[t.k].title(t.n));
+const titleOf = (t) => (t.k === 'link' ? t.title : t.k === 'channel' ? 'Join ' + t.ch : TYPES[t.k].post ? TYPES[t.k].post + ' · ' + t.ch : TYPES[t.k].title(t.n));
 function rewardText(r) {
   if (r.t === 'gold') return r.a + ' Gold';
   if (r.t === 'pond') return r.a + ' $POND';
@@ -74,7 +82,7 @@ async function tasksOfMonth(store, now) {
 
 // progress of the CURRENT task (only the current one counts)
 function progressOf(e, t) {
-  if (t.k === 'link' || t.k === 'channel') return 0;
+  if (isStep(t.k)) return 0;
   const base = e.bk === t.k ? e.b : 0;
   return Math.max(0, Math.min(t.n, (e.c[t.k] || 0) - base));
 }
@@ -91,7 +99,7 @@ function view(tasks, user, now) {
       k: t.k,
       e: TYPES[t.k].e,
       title: titleOf(t),
-      need: t.k === 'link' || t.k === 'channel' ? 1 : t.n,
+      need: isStep(t.k) ? 1 : t.n,
       prog: n < i ? (t.n || 1) : n === i ? progressOf(e, t) : 0,
       r: { t: t.r.t, id: t.r.id || null, a: t.r.a, text: rewardText(t.r) },
       go: TYPES[t.k].go,
@@ -119,7 +127,8 @@ async function current(ctx, body) {
 
 // link tasks: the player opens the link first, then waits a few seconds
 async function start(ctx, body) {
-  const { i } = await current(ctx, body);
+  const { t, i } = await current(ctx, body);
+  if (TYPES[t.k].post && !(await tg.isMember(ctx.uid, t.ch))) return { join: 'https://t.me/' + t.ch.slice(1) };
   const at = ctx.now;
   return { t: at, sig: sign(ctx.cfg, ctx.uid, monthOf(ctx.now), i, at), wait: LINK_WAIT_SEC };
 }
@@ -129,7 +138,8 @@ async function claim(ctx, body) {
   const { tasks, t, i } = await current(ctx, body);
   if (t.k === 'channel') {
     if (!(await tg.isMember(ctx.uid, t.ch))) throw ge('not_member', 'Join first, then tap Claim');
-  } else if (t.k === 'link') {
+  } else if (t.k === 'link' || TYPES[t.k].post) {
+    if (TYPES[t.k].post && !(await tg.isMember(ctx.uid, t.ch))) throw ge('not_member', 'Join first, then tap Claim');
     const at = Number(body.t);
     const a = Buffer.from(String(body.sig || ''));
     const b = Buffer.from(sign(ctx.cfg, ctx.uid, monthOf(ctx.now), i, at));
@@ -144,7 +154,7 @@ async function claim(ctx, body) {
       if (d.locked) throw ge('locked', 'Your account is under review. Contact support.');
       const e = ensure(d, ctx.now);
       if (e.i !== i) throw ge('already', 'Already claimed');
-      if (t.k !== 'link' && t.k !== 'channel' && progressOf(e, t) < t.n) throw ge('not_ready', 'Finish the task first');
+      if (!isStep(t.k) && progressOf(e, t) < t.n) throw ge('not_ready', 'Finish the task first');
       game.eventReward(d, t.r, ctx.now);
       e.i += 1;
       const next = tasks[e.i];
@@ -175,6 +185,13 @@ function parseTask(k, rt, rid, text) {
     if (!/^https:\/\/[^\s<>"']{4,300}$/i.test(L[1])) return { error: 'The link must start with https://' };
     task.url = L[1];
     amount = L[2];
+  } else if (TYPES[k].post) {
+    const [u, a] = String(text || '').trim().split(/\s+/);
+    const p = require('./lib-tasks').postLink(u);
+    if (!p) return { error: 'Start with the post link, like https://t.me/mychannel/25' };
+    task.ch = p.ch;
+    task.url = p.link;
+    amount = a;
   } else if (k === 'channel') {
     const [ch, a] = String(text || '').trim().split(/\s+/);
     if (!/^@[A-Za-z0-9_]{4,}$/.test(ch || '')) return { error: 'Start with the channel, like @mychannel' };
