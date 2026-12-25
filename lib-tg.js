@@ -68,6 +68,11 @@ async function isMember(userId, chat) {
   const st = r.result.status;
   return st === 'member' || st === 'administrator' || st === 'creator' || (st === 'restricted' && r.result.is_member === true);
 }
+// does this user boost the channel right now?  (needs the bot to be admin there)
+async function hasBoost(userId, chat) {
+  const r = await tgApi('getUserChatBoosts', { chat_id: chat, user_id: Number(userId) });
+  return !!(r && r.ok && r.result && Array.isArray(r.result.boosts) && r.result.boosts.length);
+}
 // is the bot an admin of that channel / group?  -> { ok:true, title } | { ok:false, error }
 let botId = 0;
 async function botIsAdmin(chat) {
@@ -83,4 +88,4 @@ async function botIsAdmin(chat) {
   return { ok: true, title: (c && c.ok && c.result && c.result.title) || '' };
 }
 
-module.exports = { init, setTransport, tgApi, send, edit, answer, esc, isMember, botIsAdmin, downloadFile };
+module.exports = { init, setTransport, tgApi, send, edit, answer, esc, isMember, hasBoost, botIsAdmin, downloadFile };
