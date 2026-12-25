@@ -65,6 +65,13 @@ async function oldTasks(store, now = Date.now()) {
   return n;
 }
 
+// Rented fish (Event Pass reward) whose days are over are removed from the database
+async function rentedFish(store, now = Date.now()) {
+  if (!store.col) return 0;
+  const r = await store.col.updateMany({ 'fishes.x': { $lte: now } }, { $pull: { fishes: { x: { $lte: now } } }, $inc: { ver: 1 } });
+  return (r && r.modifiedCount) || 0;
+}
+
 // Event Pass: keep last month, this month and the published next month. Anything older is deleted,
 // both the month's task list (settings) and the players' progress for it. The admin's draft is never touched.
 const prevMonth = (now) => {
@@ -102,7 +109,8 @@ function start(store) {
     try {
       const codes = await promos(store);
       const tasks = await oldTasks(store);
-      if (codes || tasks) console.log(JSON.stringify({ level: 'info', msg: 'clean done', promosRemoved: codes, tasksRemoved: tasks }));
+      const rent = await rentedFish(store);
+      if (codes || tasks || rent) console.log(JSON.stringify({ level: 'info', msg: 'clean done', promosRemoved: codes, tasksRemoved: tasks, rentEnded: rent }));
     } catch (e) {
       console.error(JSON.stringify({ level: 'warn', msg: 'clean failed: ' + String(e && e.message).slice(0, 120) }));
     }
@@ -113,4 +121,4 @@ function start(store) {
   setInterval(often, 10 * 60 * 1000).unref();
 }
 
-module.exports = { start, oldPasses, promos, oldTasks };
+module.exports = { start, oldPasses, promos, oldTasks, rentedFish };
