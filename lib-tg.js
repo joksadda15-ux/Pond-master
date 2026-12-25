@@ -22,7 +22,8 @@ async function tgApi(method, body) {
     const res = await fetch('https://api.telegram.org/bot' + token + '/' + method, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+      // a name cut in the middle of an emoji leaves half a character; Telegram refuses the whole message for that
+      body: JSON.stringify(body, (k, v) => (typeof v === 'string' && v.toWellFormed ? v.toWellFormed() : v)),
       signal: ctrl.signal,
     });
     return await res.json();
